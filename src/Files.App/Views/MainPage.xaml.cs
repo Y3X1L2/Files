@@ -172,7 +172,7 @@ namespace Files.App.Views
 			e.Handled = true;
 		}
 
-		public async void TabItemContent_ContentChanged(object? sender, TabBarItemParameter e)
+		public void TabItemContent_ContentChanged(object? sender, TabBarItemParameter e)
 		{
 			if (SidebarAdaptiveViewModel.PaneHolder is null)
 				return;
@@ -183,14 +183,13 @@ namespace Files.App.Views
 
 			LoadPaneChanged();
 			UpdateNavToolbarProperties();
-			await NavigationHelpers.UpdateInstancePropertiesAsync(paneArgs);
 
 			// Save the updated tab list
-			AppLifecycleHelper.SaveSessionTabs();
+			DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, AppLifecycleHelper.SaveSessionTabs);
 		}
 
 
-		public async void MultitaskingControl_CurrentInstanceChanged(object? sender, CurrentInstanceChangedEventArgs e)
+		public void MultitaskingControl_CurrentInstanceChanged(object? sender, CurrentInstanceChangedEventArgs e)
 		{
 			// Add null check for the event args and CurrentInstance
 			if (e?.CurrentInstance == null)
@@ -220,13 +219,6 @@ namespace Files.App.Views
 
 			e.CurrentInstance.ContentChanged -= TabItemContent_ContentChanged;
 			e.CurrentInstance.ContentChanged += TabItemContent_ContentChanged;
-
-			await NavigationHelpers.UpdateInstancePropertiesAsync(navArgs);
-
-			// Focus the content of the selected tab item (this also avoids an issue where the Omnibar sometimes steals the focus)
-			await Task.Delay(100);
-			if (!App.AppModel.IsMainWindowClosed && ContentPageContext?.ShellPage?.PaneHolder != null)
-				ContentPageContext.ShellPage.PaneHolder.FocusActivePane();
 		}
 
 		private void PaneHolder_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -503,7 +495,11 @@ namespace Files.App.Views
 					infoPaneViewModel.UnloadPreview();
 			}
 			else if (e.PropertyName == nameof(ViewModel.SelectedTabItem))
+			{
+			var selectedTab = ViewModel.SelectedTabItem;
+			DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => NavigationHelpers.UpdateWindowTitle(selectedTab));
 				HandleSidebarTabChange();
+			}
 		}
 
 		private void HandleSidebarTabChange()

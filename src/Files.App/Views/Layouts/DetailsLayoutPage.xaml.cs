@@ -36,6 +36,7 @@ namespace Files.App.Views.Layouts
 
 		// Fields
 
+		private readonly IDateTimeFormatter dateTimeFormatter = Ioc.Default.GetRequiredService<IDateTimeFormatter>();
 		private ListedItem? _nextItemToSelect;
 
 		/// <summary>
@@ -929,9 +930,9 @@ namespace Files.App.Views.Layouts
 				8 => FileList.Items.Cast<ListedItem>().Select(x => x.FileTagsUI?.Sum(x => x?.Name?.Length ?? 0) ?? 0).Max(), // file tag column
 				9 => FileList.Items.Cast<ListedItem>().Select(x => x.ItemPath?.Length ?? 0).Max(), // path column
 				10 => FileList.Items.Cast<ListedItem>().Select(x => (x as RecycleBinItem)?.ItemOriginalPath?.Length ?? 0).Max(), // original path column
-				11 => FileList.Items.Cast<ListedItem>().Select(x => (x as RecycleBinItem)?.ItemDateDeleted?.Length ?? 0).Max(), // date deleted column
-				12 => FileList.Items.Cast<ListedItem>().Select(x => x.ItemDateModified?.Length ?? 0).Max(), // date modified column
-				13 => FileList.Items.Cast<ListedItem>().Select(x => x.ItemDateCreated?.Length ?? 0).Max(), // date created column
+				11 => FileList.Items.Cast<ListedItem>().Max(x => x is RecycleBinItem item ? dateTimeFormatter.ToShortLabel(item.ItemDateDeletedReal).Length : 0),
+				12 => FileList.Items.Cast<ListedItem>().Max(x => dateTimeFormatter.ToShortLabel(x.ItemDateModifiedReal).Length),
+				13 => FileList.Items.Cast<ListedItem>().Max(x => dateTimeFormatter.ToShortLabel(x.ItemDateCreatedReal).Length),
 				14 => FileList.Items.Cast<ListedItem>().Select(x => x.ItemType?.Length ?? 0).Max(), // item type column
 				15 => FileList.Items.Cast<ListedItem>().Select(x => x.FileSize?.Length ?? 0).Max(), // item size column
 				_ => 20 // cloud status column

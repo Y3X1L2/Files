@@ -159,6 +159,7 @@ namespace Files.App.Helpers
 					tabItem.IconSource = result.Item2;
 					tabItem.ToolTipText = result.Item3;
 					RefreshTabPathHints();
+					UpdateWindowTitle(tabItem);
 				}
 			}
 		}
@@ -348,27 +349,18 @@ namespace Files.App.Helpers
 			return (tabLocationHeader, iconSource, toolTipText);
 		}
 
-		public static async Task UpdateInstancePropertiesAsync(object? navigationArg)
+		internal static void UpdateWindowTitle(TabBarItem? tabItem)
 		{
-			await SafetyExtensions.IgnoreExceptions(async () =>
-			{
-				string? windowTitle = string.Empty;
-				if (navigationArg is PaneNavigationArguments paneArgs)
-				{
-					if (!string.IsNullOrEmpty(paneArgs.LeftPaneNavPathParam) && !string.IsNullOrEmpty(paneArgs.RightPaneNavPathParam))
-					{
-						var leftTabInfo = await GetSelectedTabInfoAsync(paneArgs.LeftPaneNavPathParam);
-						var rightTabInfo = await GetSelectedTabInfoAsync(paneArgs.RightPaneNavPathParam);
-						windowTitle = $"{leftTabInfo.tabLocationHeader} | {rightTabInfo.tabLocationHeader}";
-					}
-					else
-						(windowTitle, _, _) = await GetSelectedTabInfoAsync(paneArgs.LeftPaneNavPathParam ?? string.Empty);
-				}
-				else if (navigationArg is string pathArgs)
-					(windowTitle, _, _) = await GetSelectedTabInfoAsync(pathArgs);
+			if (tabItem?.Description is not { } description || App.AppModel.IsMainWindowClosed ||
+				!ReferenceEquals(tabItem, MainPageViewModel.SelectedTabItem))
+				return;
 
-				if (navigationArg == MainPageViewModel.SelectedTabItem?.NavigationParameter?.NavigationParameter)
-					MainWindow.Instance.AppWindow.Title = $"{windowTitle} - Files";
+			SafetyExtensions.IgnoreExceptions(() =>
+			{
+				var window = MainWindow.Instance.AppWindow;
+				var title = $"{description} - Files";
+				if (window.Title != title)
+					window.Title = title;
 			});
 		}
 

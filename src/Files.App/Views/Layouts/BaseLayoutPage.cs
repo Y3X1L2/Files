@@ -1280,6 +1280,30 @@ namespace Files.App.Views.Layouts
 		// Layouts whose panel exposes a visible range override this so the settle pass can skip off-screen rows
 		protected virtual (int First, int Last) GetVisibleIndexRange() => (-1, -1);
 
+		[DynamicWindowsRuntimeCast(typeof(ListViewBase))]
+		internal void UpdateRealizedDateLabels()
+		{
+			if (ItemsControl is ListViewBase { ItemsPanelRoot: { } panel })
+				UpdateRealizedDateLabels(panel);
+		}
+
+		[DynamicWindowsRuntimeCast(typeof(SelectorItem))]
+		private static void UpdateRealizedDateLabels(DependencyObject element)
+		{
+			if (element is SelectorItem { Content: ListedItem item } container)
+			{
+				if (item.IsRealChanges)
+				{
+					item.UpdateReal();
+					UpdateItemToolTip(container, item.ItemTooltipText);
+				}
+				return;
+			}
+
+			for (int i = 0, count = VisualTreeHelper.GetChildrenCount(element); i < count; i++)
+				UpdateRealizedDateLabels(VisualTreeHelper.GetChild(element, i));
+		}
+
 		// Loads extended properties for the rows visible where the scroll stopped; rows scrolled past load when they next come into view
 		[DynamicWindowsRuntimeCast(typeof(SelectorItem))]
 		private void LoadVisibleItemsAfterScrollSettled()
@@ -1384,6 +1408,8 @@ namespace Files.App.Views.Layouts
 
 			if (item is ListedItem listedItem)
 			{
+				if (listedItem.IsRealChanges)
+					listedItem.UpdateReal();
 				UpdateItemToolTip(container, listedItem.ItemTooltipText);
 				InitializeDrag(container, listedItem);
 

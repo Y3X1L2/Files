@@ -1,6 +1,7 @@
 // Copyright (c) Files Community
 // Licensed under the MIT License.
 
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -157,7 +158,11 @@ namespace Files.App.Views.Shells
 					{
 						_IsCurrentInstanceTCS.TrySetResult();
 						_updateDateDisplayTimer?.Start();
-						ShellViewModel?.UpdateDateDisplay();
+						DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+						{
+							if (IsCurrentInstance && IsLoaded && !App.AppModel.IsMainWindowClosed)
+								ContentPage?.UpdateRealizedDateLabels();
+						});
 					}
 					else
 					{
@@ -883,17 +888,14 @@ namespace Files.App.Views.Shells
 
 		private void UpdateDateDisplayTimer_Tick(object sender, object e)
 		{
-			if (App.AppModel.IsMainWindowClosed)
+			if (!IsCurrentInstance || !IsLoaded || App.AppModel.IsMainWindowClosed)
 				return;
 
-			if (userSettingsService.GeneralSettingsService.DateTimeFormat != _lastDateTimeFormats)
+			var dateTimeFormat = userSettingsService.GeneralSettingsService.DateTimeFormat;
+			if (dateTimeFormat != _lastDateTimeFormats || dateTimeFormat == DateTimeFormats.Application)
 			{
-				_lastDateTimeFormats = userSettingsService.GeneralSettingsService.DateTimeFormat;
-				ShellViewModel?.UpdateDateDisplay();
-			}
-			else if (userSettingsService.GeneralSettingsService.DateTimeFormat == DateTimeFormats.Application)
-			{
-				ShellViewModel?.UpdateDateDisplay();
+				_lastDateTimeFormats = dateTimeFormat;
+				ContentPage?.UpdateRealizedDateLabels();
 			}
 		}
 

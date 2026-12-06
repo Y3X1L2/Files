@@ -43,6 +43,7 @@ namespace Files.App.Views
 		// Fields
 
 		private bool _wasRightPaneVisible;
+		private bool _tabFocusQueued;
 		private NavigationParams? _savedNavParamsRight;
 		private readonly PointerEventHandler _panePointerPressedHandler;
 
@@ -241,14 +242,11 @@ namespace Files.App.Views
 					secondShellPage.IsCurrentInstance = false;
 
 				if (ActivePane is not null)
-				{
 					ActivePane.IsCurrentInstance = value;
 
-					if (value && ActivePane is BaseShellPage baseShellPage)
-						baseShellPage.ContentPage?.ItemManipulationModel.FocusFileList();
-				}
-
 				CurrentInstanceChanged?.Invoke(null, this);
+				if (value)
+					QueueTabFocus();
 			}
 		}
 
@@ -265,6 +263,11 @@ namespace Files.App.Views
 		{
 			_panePointerPressedHandler = Pane_PointerPressed;
 			InitializeComponent();
+			Loaded += (_, _) =>
+			{
+				if (IsCurrentInstance)
+					QueueTabFocus();
+			};
 
 			ShellPaneArrangement = GeneralSettingsService.ShellPaneArrangementOption;
 
@@ -414,6 +417,19 @@ namespace Files.App.Views
 		}
 
 		/// <inheritdoc/>
+		private void QueueTabFocus()
+		{
+			if (_tabFocusQueued)
+				return;
+
+			_tabFocusQueued = DispatcherQueue.TryEnqueue(() =>
+			{
+				_tabFocusQueued = false;
+				if (IsCurrentInstance && IsLoaded && !AppModel.IsMainWindowClosed)
+					FocusActivePane();
+			});
+		}
+
 		public void FocusActivePane()
 		{
 			var activePane = ActivePane == (IShellPage)GetPane(0)! ? GetPane(0) : GetPane(1);

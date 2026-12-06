@@ -3555,17 +3555,6 @@ namespace Files.App.ViewModels
 			searchCTS?.Cancel();
 		}
 
-		public void UpdateDateDisplay()
-		{
-			App.Logger.LogDebug($"UpdateDateDisplay: itemCount={filesAndFolders.Count}");
-
-			foreach (var item in filesAndFolders)
-			{
-				if (item.IsRealChanges)
-					item.UpdateReal();
-			}
-		}
-
 		public void Dispose()
 		{
 			if (isDisposed)

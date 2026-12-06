@@ -365,7 +365,20 @@ namespace Files.App.Data.Items
 
 		public async Task LoadThumbnailAsync()
 		{
-			if (!string.IsNullOrEmpty(DeviceID) && !string.Equals(DeviceID, "network-folder"))
+			if (Icon is not null)
+				return;
+
+			if (Type == DriveType.Fixed && Path is { Length: > 0 } driveRoot)
+			{
+				IconData ??= await STATask.RunPooled(() => Win32Helper.GetDriveRootIcon(driveRoot), App.Logger);
+				if (IconData is null)
+				{
+					var isSystemDrive = string.Equals(driveRoot.TrimEnd('\\'), Constants.UserEnvironmentPaths.SystemDrivePath, StringComparison.OrdinalIgnoreCase);
+					var iconIndex = isSystemDrive ? Constants.ImageRes.WindowsDrive : Constants.ImageRes.GenericDiskDrive;
+					IconData = UIHelpers.GetSidebarIconResourceInfo(iconIndex)?.IconData;
+				}
+			}
+			else if (IconData is null && !string.IsNullOrEmpty(DeviceID) && !string.Equals(DeviceID, "network-folder"))
 			{
 				var result = await FileThumbnailHelper.GetIconAsync(
 					DeviceID,
@@ -376,7 +389,7 @@ namespace Files.App.Data.Items
 				IconData ??= result;
 			}
 
-			if (Root is not null)
+			if (IconData is null && Root is not null)
 			{
 				using var thumbnail = await DriveHelpers.GetThumbnailAsync(Root);
 				IconData ??= thumbnail is not null ? await thumbnail.ToByteArrayAsync() : null;

@@ -59,7 +59,7 @@ namespace Files.App.Services
 				}
 
 				var root = res.Result!;
-				using var thumbnail = await DriveHelpers.GetThumbnailAsync(root);
+			using var thumbnail = info.Type == Data.Items.DriveType.Fixed ? null : await DriveHelpers.GetThumbnailAsync(root);
 				var driveItem = await DriveItem.CreateFromPropertiesAsync(root, drive.Name.TrimEnd('\\'), info.Label, info.Type, thumbnail);
 
 				App.Logger.LogInformation($"Drive added: {driveItem.Path}, {driveItem.Type}");

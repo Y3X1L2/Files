@@ -145,6 +145,18 @@ namespace Files.App.Helpers
 
 		private static readonly Lock _iconLock = new();
 
+		internal static byte[]? GetDriveRootIcon(string path)
+		{
+			SHFILEINFOW info = default;
+			var result = PInvoke.SHGetFileInfo(path, 0, ref info, SHGFI_FLAGS.SHGFI_ICON | SHGFI_FLAGS.SHGFI_ADDOVERLAYS);
+			using var icon = new DestroyIconSafeHandle(info.hIcon, ownsHandle: true);
+			if (result == 0)
+				return null;
+
+			using var bitmap = GetBitmapFromHIcon(icon);
+			return bitmap is null ? null : (byte[]?)new ImageConverter().ConvertTo(bitmap, typeof(byte[]));
+		}
+
 		/// <summary>
 		/// Returns an icon if returnIconOnly is true, otherwise a thumbnail will be returned if available.
 		/// </summary>

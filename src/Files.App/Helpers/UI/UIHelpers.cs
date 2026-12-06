@@ -217,7 +217,9 @@ namespace Files.App.Helpers
 			var imageResList = Win32Helper.ExtractSelectedIconsFromDLL(imageres, new List<int>() {
 					Constants.ImageRes.RecycleBin,
 					Constants.ImageRes.Network,
-					Constants.ImageRes.Folder
+					Constants.ImageRes.Folder,
+					Constants.ImageRes.GenericDiskDrive,
+					Constants.ImageRes.WindowsDrive
 				}, 32);
 
 			return imageResList;

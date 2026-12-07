@@ -542,6 +542,7 @@ namespace Files.App.Views.Layouts
 
 			if (!args.IsSearchResultPage)
 			{
+				_ = shellViewModel.WarmFolderIconAsync();
 				var navigationPath = args.NavPathParam;
 				var previousDir = shellViewModel.WorkingDirectory;
 				await shellViewModel.SetWorkingDirectoryAsync(navigationPath,
@@ -1415,16 +1416,15 @@ namespace Files.App.Views.Layouts
 				UpdateItemToolTip(container, listedItem.ItemTooltipText);
 				InitializeDrag(container, listedItem);
 
-				if (listedItem.PreloadedIconData is not null && listedItem.FileImage is null)
-					_ = ParentShellPageInstance.GetRequiredShellViewModel().ApplyCachedThumbnailOrPreloadedIconAsync(listedItem);
+				var shellViewModel = ParentShellPageInstance.GetRequiredShellViewModel();
+				if (args.Phase == 0 && listedItem.FileImage is null)
+					_ = shellViewModel.ApplyInitialItemImageAsync(listedItem);
 
 				if (!listedItem.ItemPropertiesInitialized)
 				{
 					uint callbackPhase = 3;
 					args.RegisterUpdateCallback(callbackPhase, async (s, c) =>
 					{
-						var shellViewModel = ParentShellPageInstance.GetRequiredShellViewModel();
-
 						// Rows realized mid-scroll are mostly flung past before the gesture ends; the settle pass loads the ones still visible
 						if (shellViewModel.IsScrollInFlight)
 							return;

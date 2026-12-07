@@ -27,13 +27,20 @@ namespace Files.App.Services
 			});
 		}
 
-		public Task<BitmapImage?> GetIconImageAsync(string? itemPath, string? extension, bool isFolder, uint size)
+		public Task<BitmapImage?> GetIconImageAsync(string? itemPath, string? extension, bool isFolder, uint size, bool loadIfMissing = true)
 		{
 			// BitmapImage has thread affinity, so only the main window's dispatcher may use this cache.
 			if (DispatcherQueue.GetForCurrentThread() is null)
 				return Task.FromResult<BitmapImage?>(null);
 
 			var key = GetKey(extension, isFolder, size);
+			if (!loadIfMissing)
+			{
+				return _imageCache.TryGetValue(key, out var request) && request.IsValueCreated
+					? request.Value
+					: Task.FromResult<BitmapImage?>(null);
+			}
+
 			return GetCachedAsync(_imageCache, key, async () =>
 			{
 				var data = await GetIconAsync(itemPath, extension, isFolder, size);

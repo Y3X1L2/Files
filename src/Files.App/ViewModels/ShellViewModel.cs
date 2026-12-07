@@ -1388,52 +1388,32 @@ namespace Files.App.ViewModels
 			return shieldIcon;
 		}
 
-		/// <summary>
-		/// Paints an item's first image at realization: the system-cached thumbnail when one exists, otherwise the preloaded icon.
-		/// </summary>
-		public async Task ApplyCachedThumbnailOrPreloadedIconAsync(ListedItem item)
+		// The folder icon is shared by the initial rows, so warm it while navigation prepares the list.
+		internal Task WarmFolderIconAsync() => iconCacheService.GetIconImageAsync(null, null, true, GetPreloadIconSize());
+
+		/// <summary>Supplies an initial image on the UI thread as the item is realized.</summary>
+		internal async Task ApplyInitialItemImageAsync(ListedItem item)
 		{
-			if (!item.IsFolder
-				&& FileExtensionHelpers.IsImageFile(item.FileExtension)
-				&& UserSettingsService.FoldersSettingsService.ShowThumbnails)
+			var cancellationToken = loadPropsCTS.Token;
+			var iconSize = GetPreloadIconSize();
+			var loadIfMissing = !IsScrollInFlight;
+			BitmapImage? image = null;
+
+			if (loadIfMissing && iconSize >= 48 && !item.IsFolder && FileExtensionHelpers.IsImageFile(item.FileExtension) &&
+				UserSettingsService.FoldersSettingsService.ShowThumbnails)
 			{
-				var thumbnailSize = LayoutSizeKindHelper.GetIconSize(folderSettings.LayoutMode);
-				if (thumbnailSize >= 48)
-				{
-					var cached = await FileThumbnailHelper.GetIconAsync(
-						item.ItemPath,
-						thumbnailSize,
-						false,
-						IconOptions.ReturnThumbnailOnly | IconOptions.ReturnOnlyIfCached);
-
-					if (cached is not null && item.FileImage is null)
-					{
-						await dispatcherQueue.EnqueueOrInvokeAsync(async () =>
-						{
-							var image = await cached.ToBitmapAsync();
-							if (image is not null && item.FileImage is null)
-								item.FileImage = image;
-						});
-
-						return;
-					}
-				}
+				var cached = await FileThumbnailHelper.GetIconAsync(item.ItemPath, iconSize, false,
+					IconOptions.ReturnThumbnailOnly | IconOptions.ReturnOnlyIfCached);
+				if (cached is not null && !cancellationToken.IsCancellationRequested && item.FileImage is null)
+					image = await cached.ToBitmapAsync();
 			}
 
-			if (item.PreloadedIconData is not null && item.FileImage is null)
-			{
-				// Fetched at the current layout's size and scale so the placeholder is pixel-identical to the final icon
-				var iconSize = GetPreloadIconSize();
-				await dispatcherQueue.EnqueueOrInvokeAsync(async () =>
-				{
-					if (item.FileImage is not null)
-						return;
+			if (cancellationToken.IsCancellationRequested || item.FileImage is not null)
+				return;
 
-					var image = await iconCacheService.GetIconImageAsync(item.ItemPath, item.FileExtension, item.IsFolder, iconSize);
-					if (image is not null && item.FileImage is null)
-						item.FileImage = image;
-				});
-			}
+			image ??= await iconCacheService.GetIconImageAsync(item.ItemPath, item.FileExtension, item.IsFolder, iconSize, loadIfMissing);
+			if (image is not null && item.FileImage is null && !cancellationToken.IsCancellationRequested && iconSize == GetPreloadIconSize())
+				item.FileImage = image;
 		}
 
 		private uint GetPreloadIconSize()

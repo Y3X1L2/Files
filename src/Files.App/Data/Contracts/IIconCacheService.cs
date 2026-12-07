@@ -9,7 +9,7 @@ namespace Files.App.Data.Contracts
 	{
 		Task<byte[]?> GetIconAsync(string? itemPath, string? extension, bool isFolder, uint size);
 
-		Task<BitmapImage?> GetIconImageAsync(string? itemPath, string? extension, bool isFolder, uint size);
+		Task<BitmapImage?> GetIconImageAsync(string? itemPath, string? extension, bool isFolder, uint size, bool loadIfMissing = true);
 
 		void Clear();
 	}

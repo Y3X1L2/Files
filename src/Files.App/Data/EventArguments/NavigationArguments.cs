@@ -1,4 +1,4 @@
-﻿// Copyright (c) Files Community
+// Copyright (c) Files Community
 // SPDX-License-Identifier: MPL-2.0
 
 namespace Files.App.Data.EventArguments
@@ -28,5 +28,7 @@ namespace Files.App.Data.EventArguments
 		public bool IsLayoutSwitch { get; set; } = false;
 
 		public IEnumerable<string>? SelectItems { get; set; }
+
+		internal NavigationArguments Copy() => (NavigationArguments)MemberwiseClone();
 	}
 }

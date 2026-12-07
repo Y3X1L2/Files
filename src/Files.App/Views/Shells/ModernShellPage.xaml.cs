@@ -18,6 +18,7 @@ namespace Files.App.Views.Shells
 			=> ItemDisplayFrame;
 
 		private NavigationInteractionTracker _navigationInteractionTracker;
+		private NavigationArguments? _frameNavigationArguments;
 
 		private NavigationParams? _NavParams;
 		public NavigationParams? NavParams
@@ -158,17 +159,23 @@ namespace Files.App.Views.Shells
 
 		private async void ItemDisplayFrame_Navigated(object sender, NavigationEventArgs e)
 		{
+			var parameters = (NavigationArguments)e.Parameter;
+			_frameNavigationArguments = parameters;
 			ContentPage = await GetContentOrNullAsync();
+			if (ReferenceEquals(_frameNavigationArguments, parameters))
+				UpdateNavigationState(parameters);
+		}
 
+		private void UpdateNavigationState(NavigationArguments parameters)
+		{
 			ToolbarViewModel.UpdateAdditionalActions();
 			if (ItemDisplayFrame.CurrentSourcePageType == typeof(DetailsLayoutPage) ||
 				ItemDisplayFrame.CurrentSourcePageType == typeof(GridLayoutPage))
 			{
 				// Reset DataGrid Rows that may be in "cut" command mode
-				ContentPage!.ResetItemOpacity();
+				ContentPage?.ResetItemOpacity();
 			}
 
-			var parameters = (e.Parameter as NavigationArguments)!;
 			var isTagSearch = parameters.NavPathParam is not null && parameters.NavPathParam.StartsWith("tag:");
 			TabBarItemParameter = new()
 			{
@@ -177,7 +184,7 @@ namespace Files.App.Views.Shells
 			};
 
 			if (parameters.IsLayoutSwitch)
-				FilesystemViewModel_DirectoryInfoUpdated(sender, EventArgs.Empty);
+				FilesystemViewModel_DirectoryInfoUpdated(this, EventArgs.Empty);
 
 			// Update the ShellViewModel with the current working directory
 			// Fixes https://github.com/files-community/Files/issues/17469
@@ -254,14 +261,12 @@ namespace Files.App.Views.Shells
 					parentDirectoryOfPath += '\\';
 
 				SelectSidebarItemFromPath();
-				ItemDisplayFrame.Navigate(
-					InstanceViewModel.FolderSettings.GetLayoutType(parentDirectoryOfPath),
-					new NavigationArguments()
-					{
-						NavPathParam = parentDirectoryOfPath,
-						AssociatedTabInstance = this
-					},
-					new SuppressNavigationTransitionInfo());
+				var pageType = InstanceViewModel.FolderSettings.GetLayoutType(parentDirectoryOfPath);
+				NavigateDirectory(pageType, new NavigationArguments
+				{
+					NavPathParam = parentDirectoryOfPath,
+					AssociatedTabInstance = this,
+				});
 			}
 		}
 
@@ -327,10 +332,7 @@ namespace Files.App.Views.Shells
 
 			if (navArgs is not null && navArgs.AssociatedTabInstance is not null)
 			{
-				ItemDisplayFrame.Navigate(
-					sourcePageType,
-					navArgs,
-					new SuppressNavigationTransitionInfo());
+				NavigateDirectory(sourcePageType, navArgs);
 			}
 			else
 			{
@@ -348,17 +350,43 @@ namespace Files.App.Views.Shells
 					return;
 				}
 
-				ItemDisplayFrame.Navigate(
-					sourcePageType,
-					new NavigationArguments()
-					{
-						NavPathParam = navigationPath,
-						AssociatedTabInstance = this
-					},
-					new SuppressNavigationTransitionInfo());
+				NavigateDirectory(sourcePageType, new NavigationArguments
+				{
+					NavPathParam = navigationPath,
+					AssociatedTabInstance = this,
+				});
 			}
 
 			ToolbarViewModel.PathControlDisplayText = shellViewModel.WorkingDirectory;
+		}
+
+		private void NavigateDirectory(Type? pageType, NavigationArguments args)
+		{
+			if (pageType == typeof(DetailsLayoutPage) &&
+				ItemDisplayFrame.Content is DetailsLayoutPage { IsLoaded: true } details &&
+				ReferenceEquals(ContentPage, details) && ItemDisplayFrame.IsNavigationStackEnabled &&
+				_frameNavigationArguments is { IsSearchResultPage: false, NavPathParam: { } previousPath } current &&
+				args is { IsSearchResultPage: false, IsLayoutSwitch: false, NavPathParam: { } path } &&
+				ReferenceEquals(args.AssociatedTabInstance, this) &&
+				path.Length > 2 && path[1] == ':' && Path.IsPathFullyQualified(path) &&
+				previousPath.Length > 2 && previousPath[1] == ':' &&
+				Path.GetPathRoot(previousPath)?.Equals(Path.GetPathRoot(path), StringComparison.OrdinalIgnoreCase) == true &&
+				!ZipStorageFolder.IsZipPath(previousPath) && !ZipStorageFolder.IsZipPath(path) &&
+				!LibraryManager.IsLibraryPath(previousPath) && !LibraryManager.IsLibraryPath(path))
+			{
+				// The Frame keeps the current parameter for its back/forward journal. Record the
+				// previous location before retargeting that parameter while keeping the page mounted.
+				ItemDisplayFrame.BackStack.Add(new PageStackEntry(typeof(DetailsLayoutPage), current.Copy(), new SuppressNavigationTransitionInfo()));
+				ItemDisplayFrame.ForwardStack.Clear();
+				current.NavPathParam = path;
+				current.SelectItems = args.SelectItems;
+				current.IsLayoutSwitch = false;
+				_ = details.NavigateToDirectoryInPlaceAsync(args);
+				UpdateNavigationState(args);
+				return;
+			}
+
+			ItemDisplayFrame.Navigate(pageType, args, new SuppressNavigationTransitionInfo());
 		}
 
 		private void FilterTextBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)

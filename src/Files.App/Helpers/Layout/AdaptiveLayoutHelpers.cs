@@ -9,7 +9,6 @@ namespace Files.App.Helpers
 	public static class AdaptiveLayoutHelpers
 	{
 		private static ILayoutSettingsService LayoutSettingsService { get; } = Ioc.Default.GetRequiredService<ILayoutSettingsService>();
-		private static IContentPageContext ContentPageContext { get; } = Ioc.Default.GetRequiredService<IContentPageContext>();
 		private static IWindowsIniService WindowsIniService { get; } = Ioc.Default.GetRequiredService<IWindowsIniService>();
 
 		// Predicts the layout from desktop.ini or a small directory sample, so navigation opens in the right layout without a post-enumeration switch
@@ -57,14 +56,14 @@ namespace Files.App.Helpers
 			}
 		}
 
-		public static void ApplyAdaptativeLayout(LayoutPreferencesManager folderSettings, IList<ListedItem> filesAndFolders)
+		public static void ApplyAdaptativeLayout(LayoutPreferencesManager folderSettings, IList<IniSectionDataItem>? desktopIni, IList<ListedItem> filesAndFolders)
 		{
 			if (LayoutSettingsService.SyncFolderPreferencesAcrossDirectories)
 				return;
 			if (folderSettings.IsLayoutModeFixed || !folderSettings.IsAdaptiveLayoutEnabled)
 				return;
 
-			switch (GetAdaptiveLayout(filesAndFolders))
+			switch (GetAdaptiveLayout(desktopIni, filesAndFolders))
 			{
 				case Layouts.Detail when folderSettings.LayoutMode is not FolderLayoutModes.DetailsView:
 					folderSettings.ToggleLayoutModeDetailsView(false);
@@ -75,18 +74,17 @@ namespace Files.App.Helpers
 			}
 		}
 
-		private static Layouts GetAdaptiveLayout(IList<ListedItem> filesAndFolders)
+		private static Layouts GetAdaptiveLayout(IList<IniSectionDataItem>? desktopIni, IList<ListedItem> filesAndFolders)
 		{
-			var pathLayout = GetPathLayout();
+			var pathLayout = GetPathLayout(desktopIni);
 			if (pathLayout is not Layouts.None)
 				return pathLayout;
 
 			return GetContentLayout(filesAndFolders);
 		}
 
-		private static Layouts GetPathLayout()
+		private static Layouts GetPathLayout(IList<IniSectionDataItem>? desktopIni)
 		{
-			var desktopIni = ContentPageContext.ShellPage?.ShellViewModel?.DesktopIni;
 			if (desktopIni is null)
 				return Layouts.None;
 

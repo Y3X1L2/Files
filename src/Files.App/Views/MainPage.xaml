@@ -1,4 +1,4 @@
-﻿<!--  Copyright (c) Files Community. Licensed under the MIT License.  -->
+<!--  Copyright (c) Files Community. Licensed under the MIT License.  -->
 <Page
 	x:Class="Files.App.Views.MainPage"
 	xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -231,12 +231,10 @@
 					</InfoBar>
 
 					<!--  Page Content  -->
-					<ContentPresenter
+					<Grid
 						x:Name="PageContent"
 						Grid.Row="2"
-						Grid.Column="0"
-						HorizontalContentAlignment="Stretch"
-						Content="{x:Bind ViewModel.SelectedTabItem.ContentFrame, Mode=OneWay}" />
+						Grid.Column="0" />
 
 					<!--  Info Pane Splitter  -->
 					<controls:GridSplitter

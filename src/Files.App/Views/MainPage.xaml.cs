@@ -11,6 +11,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
+using System.Collections.Specialized;
 using System.Runtime.InteropServices;
 using Windows.Foundation.Metadata;
 using Windows.Graphics;
@@ -40,6 +41,9 @@ namespace Files.App.Views
 		private DispatcherQueueTimer _updateDateDisplayTimer;
 		private WindowMessageMonitor? _titleBarMessageMonitor;
 
+		private const int MountedTabLimit = 3;
+		private readonly LinkedList<TabBarItem> _mountedTabs = new();
+		private TabBarItem? _visibleTab;
 		private readonly Dictionary<TabBarItem, double> _sidebarScrollByTab = new();
 		private TabBarItem? _previousSidebarTab;
 
@@ -61,6 +65,12 @@ namespace Files.App.Views
 			}
 
 			ViewModel.PropertyChanged += ViewModel_PropertyChanged;
+			Loaded += (_, _) =>
+			{
+				MainPageViewModel.AppInstances.CollectionChanged += AppInstances_CollectionChanged;
+				ShowTabContent(ViewModel.SelectedTabItem);
+			};
+			Unloaded += (_, _) => MainPageViewModel.AppInstances.CollectionChanged -= AppInstances_CollectionChanged;
 			UserSettingsService.OnSettingChangedEvent += UserSettingsService_OnSettingChangedEvent;
 			ContentPageContext.PropertyChanged += ContentPageContext_PropertyChanged;
 
@@ -499,7 +509,12 @@ namespace Files.App.Views
 			else if (e.PropertyName == nameof(ViewModel.SelectedTabItem))
 			{
 				var selectedTab = ViewModel.SelectedTabItem;
-				DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => NavigationHelpers.UpdateWindowTitle(selectedTab));
+				ShowTabContent(selectedTab);
+				DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+				{
+					if (ReferenceEquals(ViewModel.SelectedTabItem, selectedTab))
+						NavigationHelpers.UpdateWindowTitle(selectedTab);
+				});
 				HandleSidebarTabChange();
 			}
 		}
@@ -524,11 +539,62 @@ namespace Files.App.Views
 			});
 		}
 
+		private void ShowTabContent(TabBarItem? tab)
+		{
+			if (ReferenceEquals(_visibleTab, tab))
+				return;
+
+			if (_visibleTab?.ContentFrame is { } previous)
+				previous.Visibility = Visibility.Collapsed;
+
+			_visibleTab = tab;
+			if (tab?.ContentFrame is not { } frame)
+				return;
+
+			frame.Visibility = Visibility.Visible;
+			if (!_mountedTabs.Remove(tab))
+				PageContent.Children.Add(frame);
+			_mountedTabs.AddFirst(tab);
+
+			// Only the active frame is visible. Retain a few recent views without laying out every open tab.
+			if (_mountedTabs.Count > MountedTabLimit && _mountedTabs.Last is { } oldest)
+				UnmountTab(oldest.Value);
+		}
+
+		private void UnmountTab(TabBarItem tab)
+		{
+			if (_mountedTabs.Remove(tab) && tab.ContentFrame is { } frame)
+				PageContent.Children.Remove(frame);
+
+			if (ReferenceEquals(_visibleTab, tab))
+				_visibleTab = null;
+		}
+
+		private void AppInstances_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+		{
+			if (e.Action == NotifyCollectionChangedAction.Move)
+				return;
+
+			if (e.Action == NotifyCollectionChangedAction.Reset)
+			{
+				PageContent.Children.Clear();
+				_mountedTabs.Clear();
+				_visibleTab = null;
+				_sidebarScrollByTab.Clear();
+				_previousSidebarTab = null;
+				return;
+			}
+
+			if (e.OldItems is not null)
+			{
+				foreach (TabBarItem tab in e.OldItems)
+					DetachTabContent(tab);
+			}
+		}
+
 		internal void DetachTabContent(TabBarItem tabItem)
 		{
-			if (ReferenceEquals(PageContent.Content, tabItem.ContentFrame))
-				PageContent.Content = null;
-
+			UnmountTab(tabItem);
 			_sidebarScrollByTab.Remove(tabItem);
 			if (ReferenceEquals(_previousSidebarTab, tabItem))
 				_previousSidebarTab = null;

@@ -168,6 +168,47 @@ namespace Files.App.Views.Layouts
 			var folderSettings = FolderSettings
 				?? throw new InvalidOperationException("The details layout requires folder settings.");
 
+			ApplyDirectoryColumns(shellViewModel);
+
+			folderSettings.LayoutModeChangeRequested += FolderSettings_LayoutModeChangeRequested;
+			folderSettings.SortDirectionPreferenceUpdated += FolderSettings_SortDirectionPreferenceUpdated;
+			folderSettings.SortOptionPreferenceUpdated += FolderSettings_SortOptionPreferenceUpdated;
+			shellViewModel.PageTypeUpdated += FilesystemViewModel_PageTypeUpdated;
+			shellViewModel.ItemLoadStatusChanged += ShellViewModel_ItemLoadStatusChanged;
+			UserSettingsService.LayoutSettingsService.PropertyChanged += LayoutSettingsService_PropertyChanged;
+			FileList.Items.VectorChanged += FileListItems_VectorChanged;
+
+			var parameters = (NavigationArguments)eventArgs.Parameter;
+			if (parameters.IsLayoutSwitch)
+				_ = ReloadItemIconsAsync();
+
+			FilesystemViewModel_PageTypeUpdated(null, new PageTypeUpdatedEventArgs()
+			{
+				IsTypeCloudDrive = InstanceViewModel?.IsPageTypeCloudDrive ?? false,
+				IsTypeRecycleBin = InstanceViewModel?.IsPageTypeRecycleBin ?? false,
+				IsTypeGitRepository = InstanceViewModel?.IsGitRepository ?? false,
+				IsTypeSearchResults = InstanceViewModel?.IsPageTypeSearchResults ?? false
+			});
+
+			RootGrid_SizeChanged(null, null);
+
+			SetItemContainerStyle();
+		}
+
+		internal async Task NavigateToDirectoryInPlaceAsync(NavigationArguments args)
+		{
+			args.FocusOnNavigation = true;
+			_autoFitColumnsTimer?.Stop();
+			await LoadFolderInPlaceAsync(args);
+			if (CurrentNavigationArguments != args)
+				return;
+
+			ApplyDirectoryColumns(ParentShellPageInstance!.GetRequiredShellViewModel());
+			RootGrid_SizeChanged(null, null);
+		}
+
+		private void ApplyDirectoryColumns(ShellViewModel shellViewModel)
+		{
 			currentIconSize = LayoutSizeKindHelper.GetIconSize(FolderLayoutModes.DetailsView);
 
 			if (FolderSettings?.ColumnsViewModel is not null)
@@ -195,30 +236,6 @@ namespace Files.App.Views.Layouts
 			}
 
 			shellViewModel.EnabledGitProperties = GetEnabledGitProperties(ColumnsViewModel);
-
-			folderSettings.LayoutModeChangeRequested += FolderSettings_LayoutModeChangeRequested;
-			folderSettings.SortDirectionPreferenceUpdated += FolderSettings_SortDirectionPreferenceUpdated;
-			folderSettings.SortOptionPreferenceUpdated += FolderSettings_SortOptionPreferenceUpdated;
-			shellViewModel.PageTypeUpdated += FilesystemViewModel_PageTypeUpdated;
-			shellViewModel.ItemLoadStatusChanged += ShellViewModel_ItemLoadStatusChanged;
-			UserSettingsService.LayoutSettingsService.PropertyChanged += LayoutSettingsService_PropertyChanged;
-			FileList.Items.VectorChanged += FileListItems_VectorChanged;
-
-			var parameters = (NavigationArguments)eventArgs.Parameter;
-			if (parameters.IsLayoutSwitch)
-				_ = ReloadItemIconsAsync();
-
-			FilesystemViewModel_PageTypeUpdated(null, new PageTypeUpdatedEventArgs()
-			{
-				IsTypeCloudDrive = InstanceViewModel?.IsPageTypeCloudDrive ?? false,
-				IsTypeRecycleBin = InstanceViewModel?.IsPageTypeRecycleBin ?? false,
-				IsTypeGitRepository = InstanceViewModel?.IsGitRepository ?? false,
-				IsTypeSearchResults = InstanceViewModel?.IsPageTypeSearchResults ?? false
-			});
-
-			RootGrid_SizeChanged(null, null);
-
-			SetItemContainerStyle();
 		}
 
 		protected override void OnNavigatingFrom(NavigatingCancelEventArgs e)

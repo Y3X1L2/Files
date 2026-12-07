@@ -542,43 +542,8 @@ namespace Files.App.Views.Layouts
 
 			if (!args.IsSearchResultPage)
 			{
-				_ = shellViewModel.WarmFolderIconAsync();
-				var navigationPath = args.NavPathParam;
-				var previousDir = shellViewModel.WorkingDirectory;
-				await shellViewModel.SetWorkingDirectoryAsync(navigationPath,
-					overlapDirectoryLoad: !args.IsLayoutSwitch || previousDir != navigationPath);
-				if (isDisposed || navigationArguments != args)
+				if (!await LoadFolderAsync(args, parentShellPage, shellViewModel, folderSettings))
 					return;
-
-				// pathRoot will be empty on recycle bin path
-				var workingDir = shellViewModel.WorkingDirectory ?? string.Empty;
-				var pathRoot = GetPathRoot(workingDir);
-
-				var isRecycleBin = workingDir.StartsWith(Constants.UserEnvironmentPaths.RecycleBinPath, StringComparison.Ordinal);
-				parentShellPage.InstanceViewModel.IsPageTypeRecycleBin = isRecycleBin;
-
-				// Can't go up from recycle bin
-				parentShellPage.ToolbarViewModel.CanNavigateToParent = !(string.IsNullOrEmpty(pathRoot) || isRecycleBin);
-
-				parentShellPage.InstanceViewModel.IsPageTypeMtpDevice = workingDir.StartsWith("\\\\?\\", StringComparison.Ordinal);
-				parentShellPage.InstanceViewModel.IsPageTypeFtp = FtpHelpers.IsFtpPath(workingDir);
-				parentShellPage.InstanceViewModel.IsPageTypeZipFolder = ZipStorageFolder.IsZipPath(workingDir);
-				parentShellPage.InstanceViewModel.IsPageTypeLibrary = LibraryManager.IsLibraryPath(workingDir);
-				parentShellPage.InstanceViewModel.IsPageTypeReleaseNotes = false;
-				parentShellPage.InstanceViewModel.IsPageTypeSettings = false;
-				parentShellPage.ToolbarViewModel.PathControlDisplayText = navigationPath;
-
-				if (folderSettings.DirectorySortOption == SortOption.Path)
-					folderSettings.DirectorySortOption = SortOption.Name;
-
-				if (folderSettings.DirectoryGroupOption == GroupOption.FolderPath &&
-					!parentShellPage.InstanceViewModel.IsPageTypeLibrary)
-					folderSettings.DirectoryGroupOption = GroupOption.None;
-
-				if (!args.IsLayoutSwitch || previousDir != workingDir)
-					shellViewModel.RefreshItems(previousDir, SetSelectedItemsOnNavigation);
-				else
-					parentShellPage.ToolbarViewModel.CanGoForward = false;
 			}
 			else
 			{
@@ -636,6 +601,70 @@ namespace Files.App.Views.Layouts
 			AddHandler(UIElement.ContextRequestedEvent, contextRequestedHandler, true);
 			ItemContextFlyoutHost.InvocationPointProvider = () => contextInvocationValid ? (this, contextInvocationPosition) : null;
 			BaseContextFlyoutHost.InvocationPointProvider = () => contextInvocationValid ? (this, contextInvocationPosition) : null;
+		}
+
+		private async Task<bool> LoadFolderAsync(NavigationArguments args, IShellPage parentShellPage,
+			ShellViewModel shellViewModel, LayoutPreferencesManager folderSettings)
+		{
+			_ = shellViewModel.WarmFolderIconAsync();
+			var navigationPath = args.NavPathParam;
+			var previousDir = shellViewModel.WorkingDirectory;
+			await shellViewModel.SetWorkingDirectoryAsync(navigationPath,
+				overlapDirectoryLoad: !args.IsLayoutSwitch || previousDir != navigationPath);
+			if (isDisposed || navigationArguments != args)
+				return false;
+
+			// pathRoot will be empty on recycle bin path
+			var workingDir = shellViewModel.WorkingDirectory ?? string.Empty;
+			var pathRoot = GetPathRoot(workingDir);
+
+			var isRecycleBin = workingDir.StartsWith(Constants.UserEnvironmentPaths.RecycleBinPath, StringComparison.Ordinal);
+			parentShellPage.InstanceViewModel.IsPageTypeRecycleBin = isRecycleBin;
+
+			// Can't go up from recycle bin
+			parentShellPage.ToolbarViewModel.CanNavigateToParent = !(string.IsNullOrEmpty(pathRoot) || isRecycleBin);
+
+			parentShellPage.InstanceViewModel.IsPageTypeMtpDevice = workingDir.StartsWith("\\\\?\\", StringComparison.Ordinal);
+			parentShellPage.InstanceViewModel.IsPageTypeFtp = FtpHelpers.IsFtpPath(workingDir);
+			parentShellPage.InstanceViewModel.IsPageTypeZipFolder = ZipStorageFolder.IsZipPath(workingDir);
+			parentShellPage.InstanceViewModel.IsPageTypeLibrary = LibraryManager.IsLibraryPath(workingDir);
+			parentShellPage.InstanceViewModel.IsPageTypeReleaseNotes = false;
+			parentShellPage.InstanceViewModel.IsPageTypeSettings = false;
+			parentShellPage.ToolbarViewModel.PathControlDisplayText = navigationPath;
+
+			if (folderSettings.DirectorySortOption == SortOption.Path)
+				folderSettings.DirectorySortOption = SortOption.Name;
+
+			if (folderSettings.DirectoryGroupOption == GroupOption.FolderPath &&
+				!parentShellPage.InstanceViewModel.IsPageTypeLibrary)
+				folderSettings.DirectoryGroupOption = GroupOption.None;
+
+			if (!args.IsLayoutSwitch || previousDir != workingDir)
+				shellViewModel.RefreshItems(previousDir, SetSelectedItemsOnNavigation);
+			else
+				parentShellPage.ToolbarViewModel.CanGoForward = false;
+			return true;
+		}
+
+		protected async Task LoadFolderInPlaceAsync(NavigationArguments args)
+		{
+			var shell = ParentShellPageInstance!;
+			var model = shell.GetRequiredShellViewModel();
+			var settings = shell.InstanceViewModel.FolderSettings;
+			navigationArguments = args;
+			IsItemSelected = false;
+			contextInvocationValid = false;
+			model.EmptyTextType = EmptyTextType.None;
+			shell.InstanceViewModel.IsPageTypeSearchResults = false;
+			shell.ToolbarViewModel.CanRefresh = true;
+
+			if (!await LoadFolderAsync(args, shell, model, settings))
+				return;
+
+			model.UpdateGroupOptions();
+			UpdateCollectionViewSource();
+			settings.IsLayoutModeChanging = false;
+			SetSelectedItemsOnNavigation();
 		}
 
 		private void OnContextRequestedForPlacement(UIElement sender, ContextRequestedEventArgs e)

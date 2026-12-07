@@ -50,7 +50,6 @@ namespace Files.App.ViewModels
 
 		private Task? aProcessQueueAction;
 		private Task? gitProcessQueueAction;
-		private volatile Task? desktopIniUpdateTask;
 
 		// Files and folders list for manipulating
 		private ConcurrentCollection<ListedItem> filesAndFolders;
@@ -1123,7 +1122,7 @@ namespace Files.App.ViewModels
 		public Task ApplyFilesAndFoldersChangesAsync()
 			=> ApplyFilesAndFoldersChangesAsync(addFilesCTS.Token);
 
-		private async Task ApplyFilesAndFoldersChangesAsync(CancellationToken cancellationToken)
+		private async Task ApplyFilesAndFoldersChangesAsync(CancellationToken cancellationToken, Action? initializeListing = null)
 		{
 			try
 			{
@@ -1145,7 +1144,10 @@ namespace Files.App.ViewModels
 					{
 						try
 						{
-							if (cancellationToken.IsCancellationRequested || FilesAndFoldersFilter != filter)
+							if (cancellationToken.IsCancellationRequested)
+								return;
+							initializeListing?.Invoke();
+							if (FilesAndFoldersFilter != filter)
 								return;
 
 							pendingSearchResults.Clear();
@@ -1178,7 +1180,9 @@ namespace Files.App.ViewModels
 							isSemaphoreReleased = true;
 							bulkOperationSemaphore.Release();
 						}
-					});
+					}, initializeListing is null
+						? Microsoft.UI.Dispatching.DispatcherQueuePriority.Normal
+						: Microsoft.UI.Dispatching.DispatcherQueuePriority.High);
 
 					// The semaphore will be released in UI thread
 					isSemaphoreReleased = true;
@@ -2117,6 +2121,8 @@ namespace Files.App.ViewModels
 				return;
 			}
 
+			var updateFolderDetails = false;
+			ListedItem? pendingFolderMetadata = null;
 			try
 			{
 				cancellationToken.ThrowIfCancellationRequested();
@@ -2128,7 +2134,6 @@ namespace Files.App.ViewModels
 				IsLoadingItems = true;
 
 				filesAndFolders.Clear();
-				desktopIniUpdateTask = null;
 
 				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.InProgress });
 
@@ -2142,23 +2147,20 @@ namespace Files.App.ViewModels
 					{
 						var libItem = new LibraryItem(library);
 						foreach (var folder in library.Folders)
-							await RapidAddItemsToCollectionAsync(folder, cancellationToken, libItem);
+						{
+							var (win32, _) = await RapidAddItemsToCollectionAsync(folder, cancellationToken, libItem);
+							updateFolderDetails |= win32;
+						}
 					}
 				}
 				else
 				{
-					await RapidAddItemsToCollectionAsync(path, cancellationToken, gitProbe: gitProbe);
+					(updateFolderDetails, pendingFolderMetadata) = await RapidAddItemsToCollectionAsync(path, cancellationToken, gitProbe: gitProbe);
 				}
 
 				cancellationToken.ThrowIfCancellationRequested();
 				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete, PreviousDirectory = previousDir, Path = path });
 				IsLoadingItems = false;
-
-				if (Interlocked.Exchange(ref desktopIniUpdateTask, null) is Task task)
-					await task;
-
-				cancellationToken.ThrowIfCancellationRequested();
-				AdaptiveLayoutHelpers.ApplyAdaptativeLayout(folderSettings, filesAndFolders.ToList());
 			}
 			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
 			{
@@ -2180,8 +2182,23 @@ namespace Files.App.ViewModels
 				}
 			}
 
-			if (!cancellationToken.IsCancellationRequested)
-				postLoadCallback?.Invoke();
+			if (cancellationToken.IsCancellationRequested)
+				return;
+
+			postLoadCallback?.Invoke();
+			try
+			{
+				// A newer navigation can start while the previous folder's adornments are loading.
+				if (pendingFolderMetadata is not null)
+				{
+					await UpdateWin32FolderMetadataAsync(path, pendingFolderMetadata, cancellationToken);
+					await FinishWin32DirectoryAsync(path, cancellationToken);
+				}
+				await UpdateFolderPresentationAsync(path, updateFolderDetails, cancellationToken);
+			}
+			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+			{
+			}
 		}
 
 		private async Task ApplyGitProbeAsync(Task<(string? Directory, bool HasHead)> gitProbe, CancellationToken cancellationToken)
@@ -2192,11 +2209,12 @@ namespace Files.App.ViewModels
 			IsValidGitDirectory = state.HasHead;
 		}
 
-		private async Task RapidAddItemsToCollectionAsync(string? path, CancellationToken cancellationToken, LibraryItem? library = null,
+		private async Task<(bool Win32, ListedItem? PendingFolderMetadata)> RapidAddItemsToCollectionAsync(
+			string? path, CancellationToken cancellationToken, LibraryItem? library = null,
 			Task<(string? Directory, bool HasHead)>? gitProbe = null)
 		{
 			if (string.IsNullOrEmpty(path))
-				return;
+				return default;
 
 			var stopwatch = new Stopwatch();
 			stopwatch.Start();
@@ -2208,27 +2226,15 @@ namespace Files.App.ViewModels
 
 			switch (enumerated)
 			{
-				// Enumerated with FindFirstFileExFromApp
-				// Is folder synced to cloud storage?
-				case 0:
-					currentStorageFolder ??= await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path));
-					var syncStatus = enumeratedCloudSyncStatus ?? await CheckCloudDriveSyncStatusAsync(currentStorageFolder?.Item);
-					cancellationToken.ThrowIfCancellationRequested();
+				case DirectoryEnumeration.LocalWin32:
+					return (true, CurrentFolder);
 
-					PageTypeUpdated?.Invoke(this, new PageTypeUpdatedEventArgs()
-					{
-						IsTypeCloudDrive = syncStatus != CloudDriveSyncStatus.NotSynced && syncStatus != CloudDriveSyncStatus.Unknown,
-						IsTypeGitRepository = IsValidGitDirectory
-					});
-
-					if (!HasNoWatcher)
-						WatchForDirectoryChanges(path, syncStatus);
-					if (IsValidGitDirectory)
-						WatchForGitChanges();
+				case DirectoryEnumeration.Win32:
+					await FinishWin32DirectoryAsync(path, cancellationToken);
 					break;
 
 				// Enumerated with StorageFolder
-				case 1:
+				case DirectoryEnumeration.Storage:
 					PageTypeUpdated?.Invoke(this, new PageTypeUpdatedEventArgs() { IsTypeCloudDrive = false, IsTypeRecycleBin = isRecycleBin });
 					currentStorageFolder ??= await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path));
 					if (!HasNoWatcher)
@@ -2236,21 +2242,45 @@ namespace Files.App.ViewModels
 					break;
 
 				// Watch for changes using Win32 in Box Drive folder (#7428) and network drives (#5869)
-				case 2:
+				case DirectoryEnumeration.StorageWithWin32Watcher:
 					PageTypeUpdated?.Invoke(this, new PageTypeUpdatedEventArgs() { IsTypeCloudDrive = false });
 					if (!HasNoWatcher)
 						WatchForWin32FolderChanges(path);
 					break;
 
-				// Enumeration failed
-				case -1:
 				default:
 					break;
 			}
 
-
 			stopwatch.Stop();
 			Debug.WriteLine($"Loading of items in {path} completed in {stopwatch.ElapsedMilliseconds} milliseconds.\n");
+			return (enumerated == DirectoryEnumeration.Win32, null);
+		}
+
+		private async Task FinishWin32DirectoryAsync(string path, CancellationToken cancellationToken)
+		{
+			cancellationToken.ThrowIfCancellationRequested();
+			if (currentStorageFolder is null)
+			{
+				var folder = await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path));
+				cancellationToken.ThrowIfCancellationRequested();
+				currentStorageFolder = folder;
+			}
+
+			var syncStatus = enumeratedCloudSyncStatus ?? await CheckCloudDriveSyncStatusAsync(currentStorageFolder?.Item);
+			cancellationToken.ThrowIfCancellationRequested();
+
+			PageTypeUpdated?.Invoke(this, new PageTypeUpdatedEventArgs()
+			{
+				IsTypeCloudDrive = syncStatus != CloudDriveSyncStatus.NotSynced && syncStatus != CloudDriveSyncStatus.Unknown,
+				IsTypeGitRepository = IsValidGitDirectory
+			});
+
+			cancellationToken.ThrowIfCancellationRequested();
+			if (!HasNoWatcher)
+				WatchForDirectoryChanges(path, syncStatus);
+			if (IsValidGitDirectory)
+				WatchForGitChanges();
 		}
 
 		public void CloseWatcher()
@@ -2281,7 +2311,16 @@ namespace Files.App.ViewModels
 			}
 		}
 
-		private async Task<int> EnumerateItemsFromStandardFolderAsync(string path, CancellationToken cancellationToken, LibraryItem? library,
+		private enum DirectoryEnumeration
+		{
+			Failed,
+			Win32,
+			LocalWin32,
+			Storage,
+			StorageWithWin32Watcher,
+		}
+
+		private async Task<DirectoryEnumeration> EnumerateItemsFromStandardFolderAsync(string path, CancellationToken cancellationToken, LibraryItem? library,
 			Task<(string? Directory, bool HasHead)>? gitProbe)
 		{
 			enumeratedCloudSyncStatus = null;
@@ -2305,17 +2344,26 @@ namespace Files.App.ViewModels
 			WIN32_FIND_DATA findData = default;
 			int errorCode = 0;
 
-			// Classify the drive and open local directories in the same background dispatch.
 			if (!isNetwork)
 			{
-				(requiresNetworkAuth, hFile, findData, errorCode) = await Task.Run(FindLocalDirectory)
-					.WithTimeoutAsync(TimeSpan.FromSeconds(5));
+				var find = Task.Run(FindLocalDirectory);
+				if (library is null && path.Length > 3 && path[1] == ':' && Path.IsPathFullyQualified(path) && !enumFromStorageFolder)
+				{
+					var result = await PublishLocalWin32DirectoryAsync(path, find, gitProbe, cancellationToken);
+					if (result.Published)
+						return DirectoryEnumeration.LocalWin32;
+					(requiresNetworkAuth, hFile, findData, errorCode) = result.Opened;
+				}
+				else
+				{
+					(requiresNetworkAuth, hFile, findData, errorCode) = await find.WithTimeoutAsync(TimeSpan.FromSeconds(5));
+				}
 			}
 
 			if (requiresNetworkAuth)
 			{
 				if (!await NetworkService.AuthenticateNetworkShare(path, cancellationToken))
-					return -1;
+					return DirectoryEnumeration.Failed;
 
 				if (!enumFromStorageFolder)
 				{
@@ -2382,7 +2430,7 @@ namespace Files.App.ViewModels
 			{
 				var res = await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path, workingRoot, currentStorageFolder));
 				if (!res)
-					return -1;
+					return DirectoryEnumeration.Failed;
 
 				var storageFolder = res.Result
 					?? throw new InvalidOperationException("A successful folder lookup did not return a storage folder.");
@@ -2405,19 +2453,19 @@ namespace Files.App.ViewModels
 				{
 					ShowLocationInaccessibleOrMissing(path);
 
-					return -1;
+					return DirectoryEnumeration.Failed;
 				}
 				else if (res == FileSystemStatusCode.NotFound)
 				{
 					ShowLocationInaccessibleOrMissing(path);
 
-					return -1;
+					return DirectoryEnumeration.Failed;
 				}
 				else
 				{
 					ShowLocationUnavailable(LocationUnavailableKind.DriveUnplugged, res.ErrorCode.ToString());
 
-					return -1;
+					return DirectoryEnumeration.Failed;
 				}
 			}
 
@@ -2457,52 +2505,18 @@ namespace Files.App.ViewModels
 				await EnumFromStorageFolderAsync(path, rootFolder, currentStorageFolder, cancellationToken);
 
 				// Workaround for #7428
-				return isBoxFolder ? 2 : 1;
+				return isBoxFolder ? DirectoryEnumeration.StorageWithWin32Watcher : DirectoryEnumeration.Storage;
 			}
 			else
 			{
-				var itemModifiedDate = DateTime.Now;
-				var itemCreatedDate = DateTime.Now;
-
-				try
-				{
-					FileTimeToSystemTime(in findData.ftLastWriteTime, out var systemModifiedTimeOutput);
-					itemModifiedDate = systemModifiedTimeOutput.ToDateTime();
-
-					FileTimeToSystemTime(in findData.ftCreationTime, out SYSTEMTIME systemCreatedTimeOutput);
-					itemCreatedDate = systemCreatedTimeOutput.ToDateTime();
-				}
-				catch (ArgumentException)
-				{
-				}
-
-				var isHidden = (((FileAttributes)findData.dwFileAttributes & FileAttributes.Hidden) == FileAttributes.Hidden);
-				var opacity = isHidden ? Constants.UI.DimItemOpacity : 1d;
-
-				var currentFolder = library ?? new ListedItem(null)
-				{
-					PrimaryItemAttribute = StorageItemTypes.Folder,
-					ItemPropertiesInitialized = true,
-					ItemNameRaw = rootFolder?.DisplayName ?? Path.GetFileName(path.TrimEnd('\\')),
-					ItemDateModifiedReal = itemModifiedDate,
-					ItemDateCreatedReal = itemCreatedDate,
-					ItemType = folderTypeTextLocalized,
-					FileImage = null,
-					IsHiddenItem = isHidden,
-					Opacity = opacity,
-					LoadFileIcon = false,
-					ItemPath = path,
-					FileSize = null,
-					FileSizeBytes = 0,
-				};
-
+				var currentFolder = library ?? CreateWin32CurrentFolder(path, findData, rootFolder?.DisplayName);
 				CurrentFolder = currentFolder;
 
 				if (hFile is null)
 				{
 					ShowLocationUnavailable(LocationUnavailableKind.DriveUnplugged);
 
-					return -1;
+					return DirectoryEnumeration.Failed;
 				}
 				else if (hFile.IsInvalid)
 				{
@@ -2514,53 +2528,158 @@ namespace Files.App.ViewModels
 					{
 						ShowLocationInaccessibleOrMissing(path);
 
-						return -1;
+						return DirectoryEnumeration.Failed;
 					}
 
-					return 1;
+					return DirectoryEnumeration.Storage;
 				}
 				else
 				{
-					await Task.Run(async () =>
-					{
-						var fileList = await Win32StorageEnumerator.ListEntries(path, hFile, findData, cancellationToken, -1,
-							isGitRepository: gitProbe is not null ? IsValidGitDirectory : null,
-							intermediateAction: batch => PublishDirectoryBatchAsync(batch, cancellationToken, isFinal: false));
-						await PublishDirectoryBatchAsync(fileList, cancellationToken, isFinal: true);
-						if (cancellationToken.IsCancellationRequested)
-							return;
-						// Not awaited here: with Low priority these don't run until the UI thread goes idle
-						// after the final list update, which would delay load completion and watcher setup.
-						// The desktop.ini task is awaited before applying the adaptive layout, which reads DesktopIni.
-						_ = dispatcherQueue.EnqueueOrInvokeAsync(CheckForSolutionFile, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
-						desktopIniUpdateTask = dispatcherQueue.EnqueueOrInvokeAsync(() =>
-						{
-							GetDesktopIniFileData();
-							CheckForBackgroundImage();
-						},
-						Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
-					});
-
+					await Task.Run(() => EnumerateWin32ItemsAsync(path, hFile, findData, cancellationToken,
+						gitProbe is not null ? IsValidGitDirectory : null));
 					if (cancellationToken.IsCancellationRequested)
-						return -1;
+						return DirectoryEnumeration.Failed;
 
-					// Cache the resolved folder so the post-enum switch reuses it.
-					currentStorageFolder ??= await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path));
-					rootFolder ??= currentStorageFolder?.Item;
-					if (rootFolder is not null)
-					{
-						if (rootFolder.DisplayName is not null)
-							currentFolder.ItemNameRaw = rootFolder.DisplayName;
-
-						if (!string.Equals(path, Constants.UserEnvironmentPaths.RecycleBinPath, StringComparison.OrdinalIgnoreCase))
-						{
-							enumeratedCloudSyncStatus = await CheckCloudDriveSyncStatusAsync(rootFolder);
-							currentFolder.SyncStatusUI = CloudDriveSyncStatusUI.FromCloudDriveSyncStatus(enumeratedCloudSyncStatus.Value);
-						}
-					}
-
-					return 0;
+					await UpdateWin32FolderMetadataAsync(path, currentFolder, cancellationToken);
+					return DirectoryEnumeration.Win32;
 				}
+			}
+		}
+
+		private async Task<(bool Published, (bool RequiresNetworkAuth, Win32PInvoke.SafeFindHandle? Handle, WIN32_FIND_DATA Data, int Error) Opened)>
+			PublishLocalWin32DirectoryAsync(string path,
+				Task<(bool RequiresNetworkAuth, Win32PInvoke.SafeFindHandle? Handle, WIN32_FIND_DATA Data, int Error)> find,
+				Task<(string? Directory, bool HasHead)>? gitProbe, CancellationToken cancellationToken)
+		{
+			(bool RequiresNetworkAuth, Win32PInvoke.SafeFindHandle? Handle, WIN32_FIND_DATA Data, int Error) opened;
+			try
+			{
+				opened = await find.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+			}
+			catch (TimeoutException)
+			{
+				_ = DisposeLateDirectoryHandleAsync(find);
+				return (false, default);
+			}
+			catch (OperationCanceledException)
+			{
+				_ = DisposeLateDirectoryHandleAsync(find);
+				throw;
+			}
+
+			if (opened.RequiresNetworkAuth || opened.Handle is not { IsInvalid: false } handle)
+				return (false, opened);
+
+			using (handle)
+			{
+				var git = gitProbe is null ? default : await gitProbe.ConfigureAwait(false);
+				cancellationToken.ThrowIfCancellationRequested();
+				var folder = CreateWin32CurrentFolder(path, opened.Data, displayName: null);
+				await EnumerateWin32ItemsAsync(path, handle, opened.Data, cancellationToken,
+					gitProbe is null ? null : git.HasHead, () =>
+					{
+						currentStorageFolder = null;
+						CurrentFolder = folder;
+						if (gitProbe is not null)
+						{
+							GitDirectory = git.Directory;
+							IsValidGitDirectory = git.HasHead;
+						}
+					}).ConfigureAwait(false);
+				cancellationToken.ThrowIfCancellationRequested();
+			}
+
+			return (true, default);
+
+			static async Task DisposeLateDirectoryHandleAsync(
+				Task<(bool RequiresNetworkAuth, Win32PInvoke.SafeFindHandle? Handle, WIN32_FIND_DATA Data, int Error)> pending)
+			{
+				try
+				{
+					(await pending.ConfigureAwait(false)).Handle?.Dispose();
+				}
+				catch (Exception ex)
+				{
+					App.Logger.LogWarning(ex, ex.Message);
+				}
+			}
+		}
+
+		private async Task EnumerateWin32ItemsAsync(string path, Win32PInvoke.SafeFindHandle handle, WIN32_FIND_DATA data,
+			CancellationToken cancellationToken, bool? isGitRepository, Action? initializeListing = null)
+		{
+			Task PublishBatch(List<ListedItem> batch, bool isFinal)
+			{
+				var initialize = initializeListing;
+				initializeListing = null;
+				return PublishDirectoryBatchAsync(batch, cancellationToken, isFinal, initialize);
+			}
+
+			var fileList = await Win32StorageEnumerator.ListEntries(path, handle, data, cancellationToken, -1,
+				isGitRepository: isGitRepository, intermediateAction: batch => PublishBatch(batch, isFinal: false));
+			await PublishBatch(fileList, isFinal: true);
+		}
+
+		private ListedItem CreateWin32CurrentFolder(string path, WIN32_FIND_DATA findData, string? displayName)
+		{
+			var itemModifiedDate = DateTime.Now;
+			var itemCreatedDate = DateTime.Now;
+
+			try
+			{
+				FileTimeToSystemTime(in findData.ftLastWriteTime, out var systemModifiedTimeOutput);
+				itemModifiedDate = systemModifiedTimeOutput.ToDateTime();
+
+				FileTimeToSystemTime(in findData.ftCreationTime, out SYSTEMTIME systemCreatedTimeOutput);
+				itemCreatedDate = systemCreatedTimeOutput.ToDateTime();
+			}
+			catch (ArgumentException)
+			{
+			}
+
+			var isHidden = (((FileAttributes)findData.dwFileAttributes & FileAttributes.Hidden) == FileAttributes.Hidden);
+			var opacity = isHidden ? Constants.UI.DimItemOpacity : 1d;
+
+			return new ListedItem(null)
+			{
+				PrimaryItemAttribute = StorageItemTypes.Folder,
+				ItemPropertiesInitialized = true,
+				ItemNameRaw = displayName ?? Path.GetFileName(path.TrimEnd('\\')),
+				ItemDateModifiedReal = itemModifiedDate,
+				ItemDateCreatedReal = itemCreatedDate,
+				ItemType = folderTypeTextLocalized,
+				FileImage = null,
+				IsHiddenItem = isHidden,
+				Opacity = opacity,
+				LoadFileIcon = false,
+				ItemPath = path,
+				FileSize = null,
+				FileSizeBytes = 0,
+			};
+		}
+
+		private async Task UpdateWin32FolderMetadataAsync(string path, ListedItem folder, CancellationToken cancellationToken)
+		{
+			cancellationToken.ThrowIfCancellationRequested();
+			if (currentStorageFolder is null)
+			{
+				var storageFolder = await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path));
+				cancellationToken.ThrowIfCancellationRequested();
+				currentStorageFolder = storageFolder;
+			}
+
+			if (currentStorageFolder?.Item is not { } rootFolder)
+				return;
+
+			if (rootFolder.DisplayName is { } displayName)
+				folder.ItemNameRaw = displayName;
+
+			if (!string.Equals(path, Constants.UserEnvironmentPaths.RecycleBinPath, StringComparison.OrdinalIgnoreCase))
+			{
+				var syncStatus = await CheckCloudDriveSyncStatusAsync(rootFolder);
+				cancellationToken.ThrowIfCancellationRequested();
+				enumeratedCloudSyncStatus = syncStatus;
+				folder.SyncStatusUI = CloudDriveSyncStatusUI.FromCloudDriveSyncStatus(syncStatus);
 			}
 		}
 
@@ -2605,7 +2724,8 @@ namespace Files.App.ViewModels
 				ppiu.PasswordRequestedCallback = null;
 		}
 
-		private async Task PublishDirectoryBatchAsync(List<ListedItem> batch, CancellationToken cancellationToken, bool isFinal)
+		private async Task PublishDirectoryBatchAsync(List<ListedItem> batch, CancellationToken cancellationToken, bool isFinal,
+			Action? initializeListing = null)
 		{
 			if (cancellationToken.IsCancellationRequested || !isFinal && batch.Count == 0)
 				return;
@@ -2614,22 +2734,41 @@ namespace Files.App.ViewModels
 			if (isFinal || filesAndFolders.Count <= 10_000)
 				await OrderFilesAndFoldersAsync();
 
-			await ApplyFilesAndFoldersChangesAsync(cancellationToken);
+			await ApplyFilesAndFoldersChangesAsync(cancellationToken, initializeListing);
 		}
 
-		private void CheckForSolutionFile()
+		private async Task UpdateFolderPresentationAsync(string path, bool updateFolderDetails, CancellationToken cancellationToken)
 		{
-			SolutionFilePath = filesAndFolders.ToList().AsParallel()
-				.Where(item => FileExtensionHelpers.HasExtension(item.FileExtension, ".sln", ".slnx"))
-				.FirstOrDefault()?.ItemPath;
-		}
+			if (cancellationToken.IsCancellationRequested)
+				return;
 
-		private void GetDesktopIniFileData()
-		{
-			var workingDirectory = WorkingDirectory
-				?? throw new InvalidOperationException("The working directory has not been initialized.");
-			var path = Path.Combine(workingDirectory, "desktop.ini");
-			DesktopIni = WindowsIniService.GetData(path);
+			var entries = filesAndFolders.ToList();
+			List<IniSectionDataItem>? desktopIni = null;
+			string? solutionPath = null;
+			if (updateFolderDetails)
+			{
+				(desktopIni, solutionPath) = await Task.Run(() =>
+				{
+					var ini = WindowsIniService.GetData(Path.Combine(path, "desktop.ini"));
+					var solution = entries.FirstOrDefault(item =>
+						FileExtensionHelpers.HasExtension(item.FileExtension, ".sln", ".slnx"))?.ItemPath;
+					return (ini, solution);
+				});
+			}
+
+			await dispatcherQueue.EnqueueOrInvokeAsync(() =>
+			{
+				if (cancellationToken.IsCancellationRequested || path != WorkingDirectory)
+					return;
+
+				if (updateFolderDetails)
+				{
+					DesktopIni = desktopIni;
+					SolutionFilePath = solutionPath;
+					CheckForBackgroundImage();
+				}
+				AdaptiveLayoutHelpers.ApplyAdaptativeLayout(folderSettings, DesktopIni, entries);
+			}, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
 		}
 
 		public void CheckForBackgroundImage()

@@ -1,7 +1,6 @@
 // Copyright (c) Files Community
 // Licensed under the MIT License.
 
-using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Shapes;
@@ -68,48 +67,12 @@ namespace Files.App.UserControls.Selection
 			Active
 		}
 
-		protected void DrawRectangle(PointerPoint currentPoint, Point originDragPointShifted, FrameworkElement uiElement)
+		protected void DrawRectangle(Rect bounds, Point offset)
 		{
-			// Redraw selection rectangle according to the new point
-			if (currentPoint.Position.X >= originDragPointShifted.X)
-			{
-				double maxWidth = uiElement.ActualWidth - originDragPointShifted.X;
-				if (currentPoint.Position.Y <= originDragPointShifted.Y)
-				{
-					// Pointer was moved up and right
-					Canvas.SetLeft(selectionRectangle, Math.Max(0, originDragPointShifted.X));
-					Canvas.SetTop(selectionRectangle, Math.Max(0, currentPoint.Position.Y));
-					selectionRectangle.Width = Math.Max(0, Math.Min(currentPoint.Position.X - Math.Max(0, originDragPointShifted.X), maxWidth));
-					selectionRectangle.Height = Math.Max(0, originDragPointShifted.Y - Math.Max(0, currentPoint.Position.Y));
-				}
-				else
-				{
-					// Pointer was moved down and right
-					Canvas.SetLeft(selectionRectangle, Math.Max(0, originDragPointShifted.X));
-					Canvas.SetTop(selectionRectangle, Math.Max(0, originDragPointShifted.Y));
-					selectionRectangle.Width = Math.Max(0, Math.Min(currentPoint.Position.X - Math.Max(0, originDragPointShifted.X), maxWidth));
-					selectionRectangle.Height = Math.Max(0, currentPoint.Position.Y - Math.Max(0, originDragPointShifted.Y));
-				}
-			}
-			else
-			{
-				if (currentPoint.Position.Y <= originDragPointShifted.Y)
-				{
-					// Pointer was moved up and left
-					Canvas.SetLeft(selectionRectangle, Math.Max(0, currentPoint.Position.X));
-					Canvas.SetTop(selectionRectangle, Math.Max(0, currentPoint.Position.Y));
-					selectionRectangle.Width = Math.Max(0, originDragPointShifted.X - Math.Max(0, currentPoint.Position.X));
-					selectionRectangle.Height = Math.Max(0, originDragPointShifted.Y - Math.Max(0, currentPoint.Position.Y));
-				}
-				else
-				{
-					// Pointer was moved down and left
-					Canvas.SetLeft(selectionRectangle, Math.Max(0, currentPoint.Position.X));
-					Canvas.SetTop(selectionRectangle, Math.Max(0, originDragPointShifted.Y));
-					selectionRectangle.Width = Math.Max(0, originDragPointShifted.X - Math.Max(0, currentPoint.Position.X));
-					selectionRectangle.Height = Math.Max(0, currentPoint.Position.Y - Math.Max(0, originDragPointShifted.Y));
-				}
-			}
+			Canvas.SetLeft(selectionRectangle, bounds.IsEmpty ? 0 : bounds.X - offset.X);
+			Canvas.SetTop(selectionRectangle, bounds.IsEmpty ? 0 : bounds.Y - offset.Y);
+			selectionRectangle.Width = bounds.IsEmpty ? 0 : bounds.Width;
+			selectionRectangle.Height = bounds.IsEmpty ? 0 : bounds.Height;
 		}
 
 		protected bool HasMovedMinimalDelta(double originalX, double originalY, double currentX, double currentY)

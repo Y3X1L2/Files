@@ -356,11 +356,12 @@ namespace Files.App.Views.Layouts
 			if (e.AddedItems.Count > 0)
 				columnsOwner?.HandleSelectionChange(this);
 
-			if (SelectedItems?.Count == 1 && SelectedItem?.PrimaryItemAttribute is StorageItemTypes.Folder)
+			var selectedCount = FileList.SelectedItems.Count;
+			if (selectedCount == 1 && SelectedItem?.PrimaryItemAttribute is StorageItemTypes.Folder)
 			{
 				TryOpenSelectedFolder();
 			}
-			else if (SelectedItems?.Count > 1
+			else if (selectedCount > 1
 				|| SelectedItem?.PrimaryItemAttribute is StorageItemTypes.File
 				|| openedFolderPresenter != null && ParentShellPageInstance != null
 				&& !ParentShellPageInstance.GetRequiredShellViewModel()
@@ -722,7 +723,7 @@ namespace Files.App.Views.Layouts
 		protected override void SelectionRectangle_SelectionEnded(object? sender, EventArgs e)
 		{
 			// Open selected folder (if only one folder is selected) after the user finishes dragging the selection rectangle
-			if (SelectedItems?.Count is 1
+			if (FileList.IsLoaded && FileList.SelectedItems.Count == 1
 				&& SelectedItem is not null
 				&& SelectedItem.PrimaryItemAttribute is StorageItemTypes.Folder)
 				ItemInvoked?.Invoke(new ColumnParam { Source = this, NavPathParam = SelectedItem is IShortcutItem { TargetPath.Length: > 0 } shortcut ? shortcut.TargetPath : SelectedItem.ItemPath, ListView = FileList }, EventArgs.Empty);

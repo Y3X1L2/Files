@@ -2,235 +2,333 @@
 // Licensed under the MIT License.
 
 using CommunityToolkit.WinUI;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
+using System.Runtime.InteropServices;
 using Windows.Foundation;
 using Windows.System;
 using WinRT;
-using DispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue;
-using DispatcherQueueTimer = Microsoft.UI.Dispatching.DispatcherQueueTimer;
 
 namespace Files.App.UserControls.Selection
 {
 	public sealed class RectangleSelection_ListViewBase : RectangleSelection
 	{
-		private ListViewBase uiElement;
+		private readonly ListViewBase uiElement;
+		private readonly SelectionChangedEventHandler? selectionChanged;
+		private readonly Dictionary<object, Rect> itemBounds = [];
+		private readonly List<object> invalidItems = [];
+		private readonly HashSet<object> initialSelection = [];
+		private readonly HashSet<object> currentSelection = [];
+		private readonly HashSet<object> addedItems = [];
+		private readonly HashSet<object> removedItems = [];
+
 		private ScrollViewer? scrollViewer;
-		private SelectionChangedEventHandler? selectionChanged;
-		private DispatcherQueueTimer? timer;
-		private Point originDragPoint;
-		private Dictionary<object, System.Drawing.Rectangle> itemsPosition;
-		private List<object>? prevSelectedItems;
-		private List<object>? prevSelectedItemsDrag;
-		private ItemSelectionStrategy? selectionStrategy;
+		private Pointer? capturedPointer;
+		private Point origin;
+		private Point pointerPosition;
+		private bool invertSelection;
+		private bool preserveSelection;
+		private bool boundsDirty;
+		private bool updateQueued;
+		private bool pointerMoved;
+		private bool updatingSelection;
 
 		public RectangleSelection_ListViewBase(ListViewBase uiElement, Rectangle selectionRectangle, SelectionChangedEventHandler? selectionChanged = null)
 			: base(selectionRectangle)
 		{
 			this.uiElement = uiElement;
 			this.selectionChanged = selectionChanged;
-			itemsPosition = [];
 			InitEvents(null, null);
-		}
-
-		private void RectangleSelection_PointerMoved(object sender, PointerRoutedEventArgs e)
-		{
-			if (scrollViewer is null)
-			{
-				return;
-			}
-
-			var currentPoint = e.GetCurrentPoint(uiElement);
-			var verticalOffset = scrollViewer.VerticalOffset;
-			if (selectionState == SelectionState.Starting)
-			{
-				if (!HasMovedMinimalDelta(originDragPoint.X, originDragPoint.Y - verticalOffset, currentPoint.Position.X, currentPoint.Position.Y))
-				{
-					return;
-				}
-
-				// Clear selected items once if the pointer is pressed and moved
-				selectionStrategy!.StartSelection();
-				OnSelectionStarted();
-				selectionState = SelectionState.Active;
-			}
-			if (currentPoint.Properties.IsLeftButtonPressed)
-			{
-				var originDragPointShifted = new Point(originDragPoint.X, originDragPoint.Y - verticalOffset); // Initial drag point relative to the topleft corner
-				base.DrawRectangle(currentPoint, originDragPointShifted, uiElement);
-				// Selected area considering scrolled offset
-				var rect = new System.Drawing.Rectangle((int)Canvas.GetLeft(selectionRectangle), (int)Math.Min(originDragPoint.Y, currentPoint.Position.Y + verticalOffset), (int)selectionRectangle.Width, (int)Math.Abs(originDragPoint.Y - (currentPoint.Position.Y + verticalOffset)));
-
-				var selectedItemsBeforeChange = uiElement.SelectedItems.ToArray();
-
-				foreach (var item in itemsPosition.ToList())
-				{
-					try
-					{
-						if (rect.IntersectsWith(item.Value))
-						{
-							selectionStrategy!.HandleIntersectionWithItem(item.Key);
-						}
-						else
-						{
-							selectionStrategy!.HandleNoIntersectionWithItem(item.Key);
-						}
-					}
-					catch (ArgumentException)
-					{
-						// Item is not present in the ItemsSource
-						itemsPosition.Remove(item);
-					}
-				}
-				if (currentPoint.Position.Y > uiElement.ActualHeight - 20)
-				{
-					// Scroll down the list if pointer is at the bottom
-					var scrollIncrement = Math.Min(currentPoint.Position.Y - (uiElement.ActualHeight - 20), 40);
-					scrollViewer.ChangeView(null, verticalOffset + scrollIncrement, null, false);
-				}
-				else if (currentPoint.Position.Y < 20)
-				{
-					// Scroll up the list if pointer is at the top
-					var scrollIncrement = Math.Min(20 - currentPoint.Position.Y, 40);
-					scrollViewer.ChangeView(null, verticalOffset - scrollIncrement, null, false);
-				}
-
-				if (selectionChanged is not null)
-				{
-					var currentSelectedItemsDrag = uiElement.SelectedItems.Cast<object>().ToList();
-					if (prevSelectedItemsDrag is null || !prevSelectedItemsDrag.SequenceEqual(currentSelectedItemsDrag))
-					{
-						// Trigger SelectionChanged event if the selection has changed
-						var removedItems = selectedItemsBeforeChange.Except(currentSelectedItemsDrag).ToList();
-						selectionChanged(sender, new SelectionChangedEventArgs(removedItems, currentSelectedItemsDrag));
-						prevSelectedItemsDrag = currentSelectedItemsDrag;
-					}
-				}
-			}
 		}
 
 		private void RectangleSelection_PointerPressed(object sender, PointerRoutedEventArgs e)
 		{
-			if (scrollViewer is null)
-			{
+			if (scrollViewer is null || capturedPointer is not null || e.Pointer.PointerDeviceType == PointerDeviceType.Touch)
 				return;
+
+			var point = e.GetCurrentPoint(uiElement);
+			if (!point.Properties.IsLeftButtonPressed || !uiElement.CapturePointer(e.Pointer))
+				return;
+
+			capturedPointer = e.Pointer;
+			pointerPosition = point.Position;
+			origin = ToContentPoint(pointerPosition);
+			invertSelection = e.KeyModifiers.HasFlag(VirtualKeyModifiers.Control);
+			preserveSelection = invertSelection || e.KeyModifiers.HasFlag(VirtualKeyModifiers.Shift);
+			if (preserveSelection)
+			{
+				initialSelection.UnionWith(uiElement.SelectedItems);
+				currentSelection.UnionWith(initialSelection);
+			}
+			else
+			{
+				uiElement.SelectedItems.Clear();
 			}
 
-			itemsPosition.Clear();
-
-			scrollViewer.ViewChanged -= ScrollViewer_ViewChanged;
-			scrollViewer.ViewChanged += ScrollViewer_ViewChanged;
-
-			originDragPoint = new Point(e.GetCurrentPoint(uiElement).Position.X, e.GetCurrentPoint(uiElement).Position.Y); // Initial drag point relative to the topleft corner
-			prevSelectedItems = uiElement.SelectedItems.Cast<object>().ToList(); // Save current selected items
-
-			var verticalOffset = scrollViewer.VerticalOffset;
-			originDragPoint.Y += verticalOffset; // Initial drag point relative to the top of the list (considering scrolled offset)
-			if (!e.GetCurrentPoint(uiElement).Properties.IsLeftButtonPressed || e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Touch)
-			{
-				// Trigger only on left click, do not trigger with touch
-				return;
-			}
-
-			FetchItemsPosition();
-
-			selectionStrategy = e.KeyModifiers.HasFlag(VirtualKeyModifiers.Control) ?
-					new InvertPreviousItemSelectionStrategy(uiElement.SelectedItems, prevSelectedItems) :
-					e.KeyModifiers.HasFlag(VirtualKeyModifiers.Shift) ?
-						new ExtendPreviousItemSelectionStrategy(uiElement.SelectedItems, prevSelectedItems) :
-						new IgnorePreviousItemSelectionStrategy(uiElement.SelectedItems);
-
-			selectionStrategy.HandleNoItemSelected();
-
-			uiElement.PointerMoved -= RectangleSelection_PointerMoved;
-			uiElement.PointerMoved += RectangleSelection_PointerMoved;
 			if (selectionChanged is not null)
-			{
-				// Unsunscribe from SelectionChanged event for performance
 				uiElement.SelectionChanged -= selectionChanged;
-			}
-			uiElement.CapturePointer(e.Pointer);
+
 			selectionState = SelectionState.Starting;
+			uiElement.SelectionChanged += TrackSelectionChanged;
+			uiElement.PointerMoved += RectangleSelection_PointerMoved;
+			uiElement.ContainerContentChanging += RectangleSelection_ContainerContentChanging;
+			uiElement.SizeChanged += RectangleSelection_InvalidateBounds;
+			scrollViewer.ViewChanged += ScrollViewer_ViewChanged;
 		}
 
-		[DynamicWindowsRuntimeCast(typeof(FrameworkElement))]
-		private void FetchItemsPosition()
+		private void RectangleSelection_PointerMoved(object sender, PointerRoutedEventArgs e)
 		{
-			var verticalOffset = scrollViewer!.VerticalOffset;
-			foreach (var item in uiElement.Items.ToList().Except(itemsPosition.Keys))
+			if (capturedPointer?.PointerId != e.Pointer.PointerId)
+				return;
+
+			var point = e.GetCurrentPoint(uiElement);
+			if (!point.Properties.IsLeftButtonPressed)
+				return;
+
+			pointerPosition = point.Position;
+			if (selectionState == SelectionState.Starting)
 			{
-				var listViewItem = (FrameworkElement)uiElement.ContainerFromItem(item); // Get ListViewItem
-				if (listViewItem is null)
+				var contentPoint = ToContentPoint(pointerPosition);
+				if (!HasMovedMinimalDelta(origin.X, origin.Y, contentPoint.X, contentPoint.Y))
+					return;
+
+				selectionState = SelectionState.Active;
+				OnSelectionStarted();
+				if (!preserveSelection && currentSelection.Count > 0)
+					uiElement.SelectedItems.Clear();
+
+				boundsDirty = true;
+			}
+
+			pointerMoved = true;
+			QueueUpdate();
+		}
+
+		private Point ToContentPoint(Point point) =>
+			new(point.X + scrollViewer!.HorizontalOffset, point.Y + scrollViewer.VerticalOffset);
+
+		private void QueueUpdate()
+		{
+			if (updateQueued)
+				return;
+
+			updateQueued = true;
+			CompositionTarget.Rendering += OnRendering;
+		}
+
+		private void CancelUpdate()
+		{
+			if (!updateQueued)
+				return;
+
+			updateQueued = false;
+			CompositionTarget.Rendering -= OnRendering;
+		}
+
+		private void OnRendering(object? sender, object e)
+		{
+			CancelUpdate();
+			var scrollAtEdge = pointerMoved;
+			pointerMoved = false;
+			UpdateSelection(scrollAtEdge);
+		}
+
+		private void UpdateSelection(bool scrollAtEdge)
+		{
+			var scroller = scrollViewer!;
+			var offset = new Point(scroller.HorizontalOffset, scroller.VerticalOffset);
+			var point = new Point(pointerPosition.X + offset.X, pointerPosition.Y + offset.Y);
+			var viewport = new Rect(offset.X, offset.Y, uiElement.ActualWidth, uiElement.ActualHeight);
+			var endX = Math.Clamp(point.X, viewport.Left, viewport.Right);
+			var bounds = new Rect(
+				Math.Min(origin.X, endX),
+				Math.Min(origin.Y, point.Y),
+				Math.Abs(origin.X - endX),
+				Math.Abs(origin.Y - point.Y));
+
+			var visibleBounds = bounds;
+			visibleBounds.Intersect(viewport);
+			DrawRectangle(visibleBounds, offset);
+
+			if (boundsDirty && uiElement.ItemsPanelRoot is { } panel)
+			{
+				boundsDirty = false;
+				CacheRealizedBounds(panel, offset);
+			}
+
+			updatingSelection = true;
+			foreach (var (item, itemRect) in itemBounds)
+			{
+				bool intersects = bounds.Width > 0 && bounds.Height > 0 &&
+					bounds.Left < itemRect.Right && bounds.Right > itemRect.Left &&
+					bounds.Top < itemRect.Bottom && bounds.Bottom > itemRect.Top;
+				bool wasSelected = initialSelection.Contains(item);
+				bool shouldSelect = invertSelection ? wasSelected != intersects : wasSelected || intersects;
+				if (shouldSelect == currentSelection.Contains(item))
+					continue;
+
+				try
 				{
-					continue; // Element is not loaded (virtualized list)
+					if (shouldSelect)
+						uiElement.SelectedItems.Add(item);
+					else
+						uiElement.SelectedItems.Remove(item);
+				}
+				catch (ArgumentException)
+				{
+					// The directory changed while the selection was active.
+					invalidItems.Add(item);
+				}
+				catch (COMException)
+				{
+					// The list is updating its items.
+				}
+			}
+
+			updatingSelection = false;
+			foreach (var item in invalidItems)
+				itemBounds.Remove(item);
+			invalidItems.Clear();
+
+			NotifySelectionChanged();
+
+			if (scrollAtEdge)
+			{
+				const double edgeSize = 20;
+				var scrollBy = pointerPosition.Y > viewport.Height - edgeSize
+					? Math.Min(pointerPosition.Y - (viewport.Height - edgeSize), 40)
+					: -Math.Clamp(edgeSize - pointerPosition.Y, 0, 40);
+				if (scrollBy != 0)
+					scroller.ChangeView(null, offset.Y + scrollBy, null, false);
+			}
+		}
+
+		[DynamicWindowsRuntimeCast(typeof(SelectorItem))]
+		private void CacheRealizedBounds(DependencyObject element, Point offset)
+		{
+			if (element is SelectorItem { Content: ListedItem item } container)
+			{
+				if (container.ActualWidth > 0 && container.ActualHeight > 0)
+				{
+					var position = container.TransformToVisual(uiElement).TransformPoint(default);
+					itemBounds[item] = new Rect(position.X + offset.X, position.Y + offset.Y, container.ActualWidth, container.ActualHeight);
 				}
 
-				var gt = listViewItem.TransformToVisual(uiElement);
-				var itemStartPoint = gt.TransformPoint(new Point(0, verticalOffset)); // Get item position relative to the top of the list (considering scrolled offset)
-				var itemRect = new System.Drawing.Rectangle((int)itemStartPoint.X, (int)itemStartPoint.Y, (int)listViewItem.ActualWidth, (int)listViewItem.ActualHeight);
-				itemsPosition[item] = itemRect;
+				return;
 			}
+
+			for (int i = 0, count = VisualTreeHelper.GetChildrenCount(element); i < count; i++)
+				CacheRealizedBounds(VisualTreeHelper.GetChild(element, i), offset);
 		}
 
-		private void ScrollViewer_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+		private void TrackSelectionChanged(object sender, SelectionChangedEventArgs e)
 		{
-			if (timer is null)
+			foreach (var item in e.RemovedItems)
 			{
-				timer = DispatcherQueue.GetForCurrentThread().CreateTimer();
+				currentSelection.Remove(item);
+				if (!addedItems.Remove(item))
+					removedItems.Add(item);
 			}
-			if (!timer.IsRunning)
+
+			foreach (var item in e.AddedItems)
 			{
-				timer.Debounce(FetchItemsPosition, TimeSpan.FromMilliseconds(1000));
+				currentSelection.Add(item);
+				if (!removedItems.Remove(item))
+					addedItems.Add(item);
 			}
+
+			if (!updatingSelection && selectionState == SelectionState.Active)
+				QueueUpdate();
 		}
+
+		private void NotifySelectionChanged()
+		{
+			if (selectionChanged is not null && (addedItems.Count > 0 || removedItems.Count > 0))
+				selectionChanged(uiElement, new SelectionChangedEventArgs(removedItems.ToList(), addedItems.ToList()));
+
+			addedItems.Clear();
+			removedItems.Clear();
+		}
+
+		private void InvalidateBounds()
+		{
+			boundsDirty = true;
+			if (selectionState == SelectionState.Active)
+				QueueUpdate();
+		}
+
+		private void ScrollViewer_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e) => InvalidateBounds();
+
+		private void RectangleSelection_ContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs e)
+		{
+			if (e.Phase == 0)
+				InvalidateBounds();
+		}
+
+		private void RectangleSelection_InvalidateBounds(object sender, SizeChangedEventArgs e) => InvalidateBounds();
+
+		private void RectangleSelection_PointerReleased(object sender, PointerRoutedEventArgs e) =>
+			EndPointerSelection(e, finishAtCurrentPoint: true);
+
+		private void RectangleSelection_PointerCanceled(object sender, PointerRoutedEventArgs e) =>
+			EndPointerSelection(e, finishAtCurrentPoint: false);
 
 		[DynamicWindowsRuntimeCast(typeof(ListViewBase))]
-		private void RectangleSelection_PointerReleased(object sender, PointerRoutedEventArgs e)
+		private void EndPointerSelection(PointerRoutedEventArgs e, bool finishAtCurrentPoint)
 		{
-			if (scrollViewer is null) return;
-			Canvas.SetLeft(selectionRectangle, 0);
-			Canvas.SetTop(selectionRectangle, 0);
-			selectionRectangle.Width = 0;
-			selectionRectangle.Height = 0;
-			uiElement.PointerMoved -= RectangleSelection_PointerMoved;
+			if (capturedPointer?.PointerId != e.Pointer.PointerId)
+				return;
 
-			scrollViewer.ViewChanged -= ScrollViewer_ViewChanged;
-			uiElement.ReleasePointerCapture(e.Pointer);
-			if (selectionChanged is not null)
+			if (selectionState == SelectionState.Active && finishAtCurrentPoint)
 			{
-				// Restore and trigger SelectionChanged event
-				uiElement.SelectionChanged -= selectionChanged;
-				uiElement.SelectionChanged += selectionChanged;
-				if (prevSelectedItems is null || !uiElement.SelectedItems.SequenceEqual(prevSelectedItems))
-				{
-					// Trigger SelectionChanged event if the selection has changed
-					selectionChanged(sender, null);
-				}
-			}
-			if (selectionState == SelectionState.Active || e.OriginalSource is ListViewBase)
-			{
-				// Always trigger SelectionEnded to focus the file list when clicking on the empty space (#2977)
-				OnSelectionEnded();
+				pointerPosition = e.GetCurrentPoint(uiElement).Position;
+				UpdateSelection(scrollAtEdge: false);
 			}
 
-			selectionStrategy = null;
-			selectionState = SelectionState.Inactive;
-
-			prevSelectedItemsDrag = null;
-
+			FinishSelection(e.OriginalSource is ListViewBase);
 			e.Handled = true;
 		}
 
-		private void RectangleSelection_SizeChanged(object sender, object e)
+		private void FinishSelection(bool focusAfterClick)
+		{
+			if (capturedPointer is not { } pointer)
+				return;
+
+			var wasDragging = selectionState == SelectionState.Active;
+			selectionState = SelectionState.Inactive;
+			capturedPointer = null;
+			CancelUpdate();
+			pointerMoved = false;
+
+			uiElement.PointerMoved -= RectangleSelection_PointerMoved;
+			uiElement.ContainerContentChanging -= RectangleSelection_ContainerContentChanging;
+			uiElement.SizeChanged -= RectangleSelection_InvalidateBounds;
+			scrollViewer!.ViewChanged -= ScrollViewer_ViewChanged;
+			uiElement.SelectionChanged -= TrackSelectionChanged;
+			if (selectionChanged is not null)
+				uiElement.SelectionChanged += selectionChanged;
+			uiElement.ReleasePointerCapture(pointer);
+
+			DrawRectangle(default, default);
+			NotifySelectionChanged();
+			if (wasDragging || focusAfterClick)
+				OnSelectionEnded();
+
+			itemBounds.Clear();
+			initialSelection.Clear();
+			currentSelection.Clear();
+		}
+
+		private void RectangleSelection_SizeChanged(object sender, SizeChangedEventArgs e)
 		{
 			scrollViewer ??= DependencyObjectHelpers.FindChild<ScrollViewer>(uiElement, sv => sv.VerticalScrollMode != ScrollMode.Disabled);
-
 			if (scrollViewer is not null)
-			{
 				uiElement.SizeChanged -= RectangleSelection_SizeChanged;
-			}
 		}
 
 		private void InitEvents(object? sender, RoutedEventArgs? e)
@@ -238,21 +336,18 @@ namespace Files.App.UserControls.Selection
 			if (!uiElement.IsLoaded)
 			{
 				uiElement.Loaded += InitEvents;
+				return;
 			}
-			else
-			{
-				uiElement.Loaded -= InitEvents;
-				uiElement.PointerPressed += RectangleSelection_PointerPressed;
-				uiElement.PointerReleased += RectangleSelection_PointerReleased;
-				uiElement.PointerCaptureLost += RectangleSelection_PointerReleased;
-				uiElement.PointerCanceled += RectangleSelection_PointerReleased;
 
-				scrollViewer = DependencyObjectHelpers.FindChild<ScrollViewer>(uiElement, sv => sv.VerticalScrollMode != ScrollMode.Disabled);
-				if (scrollViewer is null)
-				{
-					uiElement.SizeChanged += RectangleSelection_SizeChanged;
-				}
-			}
+			uiElement.Loaded -= InitEvents;
+			uiElement.Unloaded += (_, _) => FinishSelection(focusAfterClick: false);
+			uiElement.PointerPressed += RectangleSelection_PointerPressed;
+			uiElement.PointerReleased += RectangleSelection_PointerReleased;
+			uiElement.PointerCaptureLost += RectangleSelection_PointerCanceled;
+			uiElement.PointerCanceled += RectangleSelection_PointerCanceled;
+			scrollViewer = DependencyObjectHelpers.FindChild<ScrollViewer>(uiElement, sv => sv.VerticalScrollMode != ScrollMode.Disabled);
+			if (scrollViewer is null)
+				uiElement.SizeChanged += RectangleSelection_SizeChanged;
 		}
 	}
 }

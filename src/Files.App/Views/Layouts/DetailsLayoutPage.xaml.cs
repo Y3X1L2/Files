@@ -416,10 +416,10 @@ namespace Files.App.Views.Layouts
 		protected override void OnSelectionChanged(SelectionChangedEventArgs e)
 		{
 			foreach (var item in e.AddedItems)
-				SetCheckboxSelectionState(item);
+				SetCheckboxSelectionState(item, isSelected: true);
 
 			foreach (var item in e.RemovedItems)
-				SetCheckboxSelectionState(item);
+				SetCheckboxSelectionState(item, isSelected: false);
 
 			UpdateSelectAllCheckboxState();
 		}
@@ -1157,19 +1157,19 @@ namespace Files.App.Views.Layouts
 
 		[DynamicWindowsRuntimeCast(typeof(ListViewItem))]
 		[DynamicWindowsRuntimeCast(typeof(CheckBox))]
-		private void SetCheckboxSelectionState(object item, ListViewItem? lviContainer = null)
+		private void SetCheckboxSelectionState(object item, ListViewItem? lviContainer = null, bool? isSelected = null)
 		{
 			var container = lviContainer ?? FileList.ContainerFromItem(item) as ListViewItem;
 			if (container is not null)
 			{
-				var checkbox = container.FindDescendant("SelectionCheckbox") as CheckBox;
+				var checkbox = GetSelectionCheckbox(container);
 				if (checkbox is not null)
 				{
 					// Temporarily disable events to avoid selecting wrong items
 					checkbox.Checked -= ItemSelected_Checked;
 					checkbox.Unchecked -= ItemSelected_Unchecked;
 
-					checkbox.IsChecked = FileList.SelectedItems.Contains(item);
+					checkbox.IsChecked = isSelected ?? FileList.SelectedItems.Contains(item);
 
 					checkbox.Checked += ItemSelected_Checked;
 					checkbox.Unchecked += ItemSelected_Unchecked;

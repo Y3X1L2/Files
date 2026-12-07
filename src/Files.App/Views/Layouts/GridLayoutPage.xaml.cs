@@ -417,10 +417,10 @@ namespace Files.App.Views.Layouts
 		protected override void OnSelectionChanged(SelectionChangedEventArgs e)
 		{
 			foreach (var item in e.AddedItems)
-				SetCheckboxSelectionState(item);
+				SetCheckboxSelectionState(item, isSelected: true);
 
 			foreach (var item in e.RemovedItems)
-				SetCheckboxSelectionState(item);
+				SetCheckboxSelectionState(item, isSelected: false);
 		}
 
 		[DynamicWindowsRuntimeCast(typeof(GridViewItem))]
@@ -869,7 +869,7 @@ namespace Files.App.Views.Layouts
 
 		[DynamicWindowsRuntimeCast(typeof(GridViewItem))]
 		[DynamicWindowsRuntimeCast(typeof(CheckBox))]
-		private void SetCheckboxSelectionState(object item, GridViewItem? lviContainer = null)
+		private void SetCheckboxSelectionState(object item, GridViewItem? lviContainer = null, bool? isSelected = null)
 		{
 			var container = lviContainer ?? FileList.ContainerFromItem(item) as GridViewItem;
 			if (container is not null)
@@ -881,7 +881,7 @@ namespace Files.App.Views.Layouts
 					checkbox.Checked -= ItemSelected_Checked;
 					checkbox.Unchecked -= ItemSelected_Unchecked;
 
-					checkbox.IsChecked = FileList.SelectedItems.Contains(item);
+					checkbox.IsChecked = isSelected ?? FileList.SelectedItems.Contains(item);
 
 					checkbox.Checked += ItemSelected_Checked;
 					checkbox.Unchecked += ItemSelected_Unchecked;

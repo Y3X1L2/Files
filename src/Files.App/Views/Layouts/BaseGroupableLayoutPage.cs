@@ -252,7 +252,7 @@ namespace Files.App.Views.Layouts
 
 			var selectedItems = ListViewBase.SelectedItems.Cast<ListedItem>().Where(x => x is not null).ToList();
 
-			if (SelectedItems is not null && SelectedItems.SequenceEqual(selectedItems))
+			if (!isDraggingSelectionRectangle && SelectedItems is { } previousSelection && previousSelection.SequenceEqual(selectedItems))
 				return;
 
 			SelectedItems = selectedItems;
@@ -274,7 +274,8 @@ namespace Files.App.Views.Layouts
 		{
 			isDraggingSelectionRectangle = false;
 			FlushSelectionToToolbar();
-			ListViewBase.Focus(FocusState.Programmatic);
+			if (ListViewBase.IsLoaded)
+				ListViewBase.Focus(FocusState.Programmatic);
 		}
 
 		protected static bool ShouldShowExtensionInRename(ListedItem item) =>

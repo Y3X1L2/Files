@@ -35,8 +35,14 @@ namespace Files.App.Utils.Storage
 			var naturalStringComparer = NaturalStringComparer.GetForProcessor();
 
 			// Function to prioritize folders (if sortFilesFirst is false) or files (if sortFilesFirst is true)
-			bool PrioritizeFilesOrFolders(ListedItem listedItem)
-				=> (listedItem.PrimaryItemAttribute == StorageItemTypes.File || listedItem.IsShortcut || listedItem.IsArchive) ^ sortFilesFirst;
+			bool PrioritizeFilesOrFolders(ListedItem listedItem) => SortAfterOtherItems(listedItem, sortFilesFirst);
+
+			if (directorySortOption == SortOption.Name && filesAndFolders is List<ListedItem> list &&
+				list.Count >= 128 && IsInNameOrder(list, naturalStringComparer, directorySortDirection,
+					sortDirectoriesAlongsideFiles, sortFilesFirst))
+			{
+				return list;
+			}
 
 			IOrderedEnumerable<ListedItem> ordered;
 
@@ -90,6 +96,39 @@ namespace Files.App.Utils.Storage
 			}
 
 			return ordered;
+		}
+
+		private static bool SortAfterOtherItems(ListedItem item, bool sortFilesFirst)
+			=> (item.PrimaryItemAttribute == StorageItemTypes.File || item.IsShortcut || item.IsArchive) ^ sortFilesFirst;
+
+		private static bool IsInNameOrder(List<ListedItem> items, IComparer<object?> namesComparer,
+			SortDirection direction, bool sortDirectoriesAlongsideFiles, bool sortFilesFirst)
+		{
+			var ascending = direction == SortDirection.Ascending;
+			var previousName = items[0].Name;
+			var previousGroup = !sortDirectoriesAlongsideFiles && SortAfterOtherItems(items[0], sortFilesFirst);
+			for (var i = 1; i < items.Count; i++)
+			{
+				var item = items[i];
+				var currentName = item.Name;
+				var currentGroup = !sortDirectoriesAlongsideFiles && SortAfterOtherItems(item, sortFilesFirst);
+				if (previousGroup != currentGroup)
+				{
+					if (previousGroup)
+						return false;
+				}
+				else
+				{
+					var order = namesComparer.Compare(previousName, currentName);
+					if (ascending ? order > 0 : order < 0)
+						return false;
+				}
+
+				previousName = currentName;
+				previousGroup = currentGroup;
+			}
+
+			return true;
 		}
 	}
 }

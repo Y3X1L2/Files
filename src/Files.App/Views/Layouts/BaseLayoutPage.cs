@@ -62,6 +62,7 @@ namespace Files.App.Views.Layouts
 		public event PropertyChangedEventHandler? PropertyChanged;
 
 		protected NavigationArguments? navigationArguments;
+		internal NavigationArguments? CurrentNavigationArguments => navigationArguments;
 
 		private CancellationTokenSource? shellContextMenuItemCancellationToken;
 		private CancellationTokenSource? groupingCancellationToken;
@@ -996,7 +997,7 @@ namespace Files.App.Views.Layouts
 			if (items is null)
 				return;
 
-			var isSizeKnown = !items.Any(item => string.IsNullOrEmpty(item.FileSize));
+			var isSizeKnown = !items.Any(item => !item.HasKnownFileSize);
 			if (isSizeKnown)
 			{
 				decimal size = items.Sum(item => item.FileSizeBytes);

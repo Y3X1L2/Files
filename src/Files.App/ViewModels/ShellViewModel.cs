@@ -908,7 +908,6 @@ namespace Files.App.ViewModels
 			}
 		}
 
-		private bool IsLoadingCancelled { get; set; }
 
 		public void CancelLoadAndClearFiles()
 		{
@@ -916,12 +915,10 @@ namespace Files.App.ViewModels
 			CloseWatcher();
 			CancelNetworkAvailabilityUpdate();
 			IsNetworkDiscoveryInfoBarOpen = false;
-			if (IsLoadingItems)
-			{
-				IsLoadingCancelled = true;
-				addFilesCTS.Cancel();
-				addFilesCTS = new CancellationTokenSource();
-			}
+			var previousLoad = addFilesCTS;
+			addFilesCTS = new CancellationTokenSource();
+			previousLoad.Cancel();
+			IsLoadingItems = false;
 			CancelExtendedPropertiesLoading();
 			foreach (var key in thumbnailRetryDebounce.Keys)
 			{
@@ -2119,12 +2116,10 @@ namespace Files.App.ViewModels
 			if (string.IsNullOrEmpty(path))
 				return;
 
+			var cancellationToken = addFilesCTS.Token;
 			try
 			{
-				// Only one instance at a time should access this function
-				// Wait here until the previous one has ended
-				// If we're waiting and a new update request comes through simply drop this instance
-				await enumFolderSemaphore.WaitAsync(semaphoreCTS.Token);
+				await enumFolderSemaphore.WaitAsync(cancellationToken);
 			}
 			catch (OperationCanceledException)
 			{
@@ -2133,7 +2128,9 @@ namespace Files.App.ViewModels
 
 			try
 			{
-				// Drop all the other waiting instances
+				cancellationToken.ThrowIfCancellationRequested();
+
+				// Drop watcher work for the old directory.
 				semaphoreCTS.Cancel();
 				semaphoreCTS = new CancellationTokenSource();
 
@@ -2150,33 +2147,49 @@ namespace Files.App.ViewModels
 					{
 						var libItem = new LibraryItem(library);
 						foreach (var folder in library.Folders)
-							await RapidAddItemsToCollectionAsync(folder, libItem);
+							await RapidAddItemsToCollectionAsync(folder, cancellationToken, libItem);
 					}
 				}
 				else
 				{
-					await RapidAddItemsToCollectionAsync(path, isGitRepository: postLoadCallback is not null ? IsValidGitDirectory : null);
+					await RapidAddItemsToCollectionAsync(path, cancellationToken, isGitRepository: postLoadCallback is not null ? IsValidGitDirectory : null);
 				}
 
+				cancellationToken.ThrowIfCancellationRequested();
 				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete, PreviousDirectory = previousDir, Path = path });
 				IsLoadingItems = false;
 
 				if (Interlocked.Exchange(ref desktopIniUpdateTask, null) is Task task)
 					await task;
 
+				cancellationToken.ThrowIfCancellationRequested();
 				AdaptiveLayoutHelpers.ApplyAdaptativeLayout(folderSettings, filesAndFolders.ToList());
+			}
+			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+			{
+				return;
 			}
 			finally
 			{
-				// Make sure item count is updated
-				DirectoryInfoUpdated?.Invoke(this, EventArgs.Empty);
-				enumFolderSemaphore.Release();
+				try
+				{
+					if (!cancellationToken.IsCancellationRequested)
+					{
+						IsLoadingItems = false;
+						DirectoryInfoUpdated?.Invoke(this, EventArgs.Empty);
+					}
+				}
+				finally
+				{
+					enumFolderSemaphore.Release();
+				}
 			}
 
-			postLoadCallback?.Invoke();
+			if (!cancellationToken.IsCancellationRequested)
+				postLoadCallback?.Invoke();
 		}
 
-		private async Task RapidAddItemsToCollectionAsync(string? path, LibraryItem? library = null, bool? isGitRepository = null)
+		private async Task RapidAddItemsToCollectionAsync(string? path, CancellationToken cancellationToken, LibraryItem? library = null, bool? isGitRepository = null)
 		{
 			if (string.IsNullOrEmpty(path))
 				return;
@@ -2185,10 +2198,9 @@ namespace Files.App.ViewModels
 			stopwatch.Start();
 
 			var isRecycleBin = path.StartsWith(Constants.UserEnvironmentPaths.RecycleBinPath, StringComparison.Ordinal);
-			var enumerated = await EnumerateItemsFromStandardFolderAsync(path, addFilesCTS.Token, library, isGitRepository);
-
-			// Hide progressbar after enumeration
-			IsLoadingItems = false;
+			cancellationToken.ThrowIfCancellationRequested();
+			var enumerated = await EnumerateItemsFromStandardFolderAsync(path, cancellationToken, library, isGitRepository);
+			cancellationToken.ThrowIfCancellationRequested();
 
 			switch (enumerated)
 			{
@@ -2197,6 +2209,7 @@ namespace Files.App.ViewModels
 				case 0:
 					currentStorageFolder ??= await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path));
 					var syncStatus = enumeratedCloudSyncStatus ?? await CheckCloudDriveSyncStatusAsync(currentStorageFolder?.Item);
+					cancellationToken.ThrowIfCancellationRequested();
 
 					PageTypeUpdated?.Invoke(this, new PageTypeUpdatedEventArgs()
 					{
@@ -2231,12 +2244,6 @@ namespace Files.App.ViewModels
 					break;
 			}
 
-			if (IsLoadingCancelled)
-			{
-				IsLoadingCancelled = false;
-				IsLoadingItems = false;
-				return;
-			}
 
 			stopwatch.Stop();
 			Debug.WriteLine($"Loading of items in {path} completed in {stopwatch.ElapsedMilliseconds} milliseconds.\n");
@@ -2284,47 +2291,68 @@ namespace Files.App.ViewModels
 				!isMtp &&
 				!isShellFolder &&
 				!isWslDistro;
-			bool isNetdisk = false;
-
-			try
-			{
-				// Special handling for network drives
-				if (!isNetwork)
-					isNetdisk = await Task.Run(() => new DriveInfo(path).DriveType == System.IO.DriveType.Network);
-			}
-			catch { }
-
 			bool isFtp = FtpHelpers.IsFtpPath(path);
 			bool enumFromStorageFolder = isBoxFolder || isFtp;
 
 			BaseStorageFolder? rootFolder = null;
-
-			if (isNetwork || isNetdisk)
-			{
-				var auth = await NetworkService.AuthenticateNetworkShare(path, cancellationToken);
-				if (!auth)
-					return -1;
-			}
-
-			// Off the UI thread: FindFirstFileEx blocks until the SMB timeout on an unreachable share.
+			var requiresNetworkAuth = isNetwork;
 			Win32PInvoke.SafeFindHandle? hFile = null;
 			WIN32_FIND_DATA findData = default;
 			int errorCode = 0;
-			if (!enumFromStorageFolder)
-			{
-				(hFile, findData, errorCode) = await Task.Run(() =>
-				{
-					var hFileTsk = FindFirstFileExFromAppSafe(
-						path + "\\*.*",
-						FINDEX_INFO_LEVELS.FindExInfoBasic,
-						out WIN32_FIND_DATA findDataTsk,
-						FINDEX_SEARCH_OPS.FindExSearchNameMatch,
-						IntPtr.Zero,
-						FIND_FIRST_EX_LARGE_FETCH);
 
-					return (hFileTsk, findDataTsk, hFileTsk.IsInvalid ? Marshal.GetLastWin32Error() : 0);
-				})
-				.WithTimeoutAsync(TimeSpan.FromSeconds(5));
+			// Classify the drive and open local directories in the same background dispatch.
+			if (!isNetwork)
+			{
+				(requiresNetworkAuth, hFile, findData, errorCode) = await Task.Run(FindLocalDirectory)
+					.WithTimeoutAsync(TimeSpan.FromSeconds(5));
+			}
+
+			if (requiresNetworkAuth)
+			{
+				if (!await NetworkService.AuthenticateNetworkShare(path, cancellationToken))
+					return -1;
+
+				if (!enumFromStorageFolder)
+				{
+					(hFile, findData, errorCode) = await Task.Run(FindDirectory)
+						.WithTimeoutAsync(TimeSpan.FromSeconds(5));
+				}
+			}
+
+			if (cancellationToken.IsCancellationRequested)
+			{
+				hFile?.Dispose();
+				cancellationToken.ThrowIfCancellationRequested();
+			}
+
+			(bool RequiresNetworkAuth, Win32PInvoke.SafeFindHandle? Handle, WIN32_FIND_DATA Data, int Error) FindLocalDirectory()
+			{
+				var isMappedDrive = false;
+				try
+				{
+					isMappedDrive = new DriveInfo(path).DriveType == System.IO.DriveType.Network;
+				}
+				catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
+				{
+				}
+
+				if (isMappedDrive || enumFromStorageFolder)
+					return (isMappedDrive, null, default, 0);
+
+				var (handle, data, error) = FindDirectory();
+				return (false, handle, data, error);
+			}
+
+			(Win32PInvoke.SafeFindHandle Handle, WIN32_FIND_DATA Data, int Error) FindDirectory()
+			{
+				var handle = FindFirstFileExFromAppSafe(
+					path + "\\*.*",
+					FINDEX_INFO_LEVELS.FindExInfoBasic,
+					out WIN32_FIND_DATA data,
+					FINDEX_SEARCH_OPS.FindExSearchNameMatch,
+					IntPtr.Zero,
+					FIND_FIRST_EX_LARGE_FETCH);
+				return (handle, data, handle.IsInvalid ? Marshal.GetLastWin32Error() : 0);
 			}
 
 			if (!enumFromStorageFolder && hFile is not null && !hFile.IsInvalid)

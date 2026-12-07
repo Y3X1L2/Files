@@ -29,7 +29,7 @@ namespace Files.App.Utils.Storage
 		)
 		{
 			var sampler = new IntervalSampler(500);
-			const int firstBatchSize = 256;
+			const int firstBatchSize = 1024;
 			var firstBatchSampler = new IntervalSampler(16);
 			var hasFlushedFirstBatch = false;
 			var tempList = new List<ListedItem>();
@@ -278,7 +278,6 @@ namespace Files.App.Utils.Storage
 			}
 
 			long itemSizeBytes = findData.GetSize();
-			var itemSize = itemSizeBytes.ToSizeString();
 			string itemType = fileTypeTextLocalized;
 			var itemFileExtension = itemName.Contains('.') ? Path.GetExtension(itemName) : null;
 
@@ -323,7 +322,7 @@ namespace Files.App.Utils.Storage
 						ItemDateCreatedReal = itemCreatedDate,
 						ItemType = Strings.Shortcut.GetLocalizedResource(),
 						ItemPath = itemPath,
-						FileSize = itemSize,
+						FormatSizeFromBytes = true,
 						FileSizeBytes = itemSizeBytes,
 						TargetPath = targetPath,
 						IsSymLink = true,
@@ -345,7 +344,7 @@ namespace Files.App.Utils.Storage
 						ItemDateCreatedReal = itemCreatedDate,
 						ItemType = Strings.Shortcut.GetLocalizedResource(),
 						ItemPath = itemPath,
-						FileSize = itemSize,
+						FormatSizeFromBytes = true,
 						FileSizeBytes = itemSizeBytes,
 						TargetPath = targetPath,
 						IsSymLink = true
@@ -378,7 +377,7 @@ namespace Files.App.Utils.Storage
 						ItemDateCreatedReal = itemCreatedDate,
 						ItemType = isUrl ? Strings.ShortcutWebLinkFileType.GetLocalizedResource() : Strings.Shortcut.GetLocalizedResource(),
 						ItemPath = itemPath,
-						FileSize = itemSize,
+						FormatSizeFromBytes = true,
 						FileSizeBytes = itemSizeBytes,
 						TargetPath = shInfo.TargetPath,
 						Arguments = shInfo.Arguments,
@@ -404,7 +403,7 @@ namespace Files.App.Utils.Storage
 						ItemDateCreatedReal = itemCreatedDate,
 						ItemType = isUrl ? Strings.ShortcutWebLinkFileType.GetLocalizedResource() : Strings.Shortcut.GetLocalizedResource(),
 						ItemPath = itemPath,
-						FileSize = itemSize,
+						FormatSizeFromBytes = true,
 						FileSizeBytes = itemSizeBytes,
 						TargetPath = shInfo.TargetPath,
 						Arguments = shInfo.Arguments,
@@ -442,7 +441,7 @@ namespace Files.App.Utils.Storage
 						ItemDateCreatedReal = itemCreatedDate,
 						ItemType = itemType,
 						ItemPath = itemPath,
-						FileSize = itemSize,
+						FormatSizeFromBytes = true,
 						FileSizeBytes = itemSizeBytes
 					};
 				}
@@ -462,7 +461,7 @@ namespace Files.App.Utils.Storage
 						ItemDateCreatedReal = itemCreatedDate,
 						ItemType = itemType,
 						ItemPath = itemPath,
-						FileSize = itemSize,
+						FormatSizeFromBytes = true,
 						FileSizeBytes = itemSizeBytes
 					};
 				}
@@ -482,7 +481,7 @@ namespace Files.App.Utils.Storage
 						ItemDateCreatedReal = itemCreatedDate,
 						ItemType = itemType,
 						ItemPath = itemPath,
-						FileSize = itemSize,
+						FormatSizeFromBytes = true,
 						FileSizeBytes = itemSizeBytes
 					};
 				}

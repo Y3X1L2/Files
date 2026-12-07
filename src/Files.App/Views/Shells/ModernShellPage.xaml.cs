@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
 using System.IO;
 using Windows.System;
+using WinRT;
 
 namespace Files.App.Views.Shells
 {
@@ -315,6 +316,7 @@ namespace Files.App.Views.Shells
 				new SuppressNavigationTransitionInfo());
 		}
 
+		[DynamicWindowsRuntimeCast(typeof(BaseLayoutPage))]
 		public override void NavigateToPath(string? navigationPath, Type? sourcePageType, NavigationArguments? navArgs = null)
 		{
 			var shellViewModel = ShellViewModel!;
@@ -332,23 +334,19 @@ namespace Files.App.Views.Shells
 			}
 			else
 			{
-				if ((string.IsNullOrEmpty(navigationPath) ||
-					string.IsNullOrEmpty(shellViewModel.WorkingDirectory) ||
-					navigationPath.TrimEnd(Path.DirectorySeparatorChar).Equals(
-						shellViewModel.WorkingDirectory.TrimEnd(Path.DirectorySeparatorChar),
-						StringComparison.OrdinalIgnoreCase)) &&
-					(TabBarItemParameter?.NavigationParameter is not string navArg ||
-					string.IsNullOrEmpty(navArg) ||
-					!navArg.StartsWith("tag:"))) // Return if already selected
+				if (string.IsNullOrEmpty(navigationPath))
+					return;
+
+				// The requested path can be newer than WorkingDirectory while navigation is pending.
+				if (ItemDisplayFrame.CurrentSourcePageType == sourcePageType &&
+					ItemDisplayFrame.Content is BaseLayoutPage { CurrentNavigationArguments: { IsSearchResultPage: false, NavPathParam: { } currentPath } } &&
+					navigationPath.TrimEnd(Path.DirectorySeparatorChar).Equals(currentPath.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
 				{
 					if (InstanceViewModel?.FolderSettings is LayoutPreferencesManager fsModel)
 						fsModel.IsLayoutModeChanging = false;
 
 					return;
 				}
-
-				if (string.IsNullOrEmpty(navigationPath))
-					return;
 
 				ItemDisplayFrame.Navigate(
 					sourcePageType,

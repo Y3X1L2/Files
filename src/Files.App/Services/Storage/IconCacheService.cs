@@ -23,7 +23,7 @@ namespace Files.App.Services
 			{
 				// Cache generic icons by type across local, virtual and remote locations.
 				var iconPath = isFolder ? Environment.SystemDirectory : _dummyPath + extension;
-				return FileThumbnailHelper.GetIconAsync(iconPath, size, isFolder, IconOptions.ReturnIconOnly);
+				return Task.Run(() => FileThumbnailHelper.GetIconAsync(iconPath, size, isFolder, IconOptions.ReturnIconOnly));
 			});
 		}
 

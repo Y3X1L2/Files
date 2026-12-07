@@ -268,11 +268,18 @@ namespace Files.App.Utils
 		public string? FileExtension { get; set; }
 
 		private string? fileSize;
+		private bool formatSizeFromBytes;
+
+		internal bool FormatSizeFromBytes { init => formatSizeFromBytes = value; }
+
+		internal bool HasKnownFileSize => formatSizeFromBytes || !string.IsNullOrEmpty(fileSize);
+
 		public string? FileSize
 		{
-			get => fileSize;
+			get => formatSizeFromBytes ? fileSize ??= FileSizeBytes.ToSizeString() : fileSize;
 			set
 			{
+				formatSizeFromBytes = false;
 				SetProperty(ref fileSize, value);
 				OnPropertyChanged(nameof(FileSizeDisplay));
 				OnPropertyChanged(nameof(ShowViewSizeButton));

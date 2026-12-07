@@ -1112,17 +1112,14 @@ namespace Files.App.ViewModels
 			=> string.IsNullOrEmpty(filter) || item.Name?.Contains(filter, StringComparison.OrdinalIgnoreCase) == true;
 
 		// Apply changes immediately after manipulating on filesAndFolders completed
-		public async Task ApplyFilesAndFoldersChangesAsync()
+		public Task ApplyFilesAndFoldersChangesAsync()
+			=> ApplyFilesAndFoldersChangesAsync(addFilesCTS.Token);
+
+		private async Task ApplyFilesAndFoldersChangesAsync(CancellationToken cancellationToken)
 		{
 			try
 			{
-				// CollectionChanged will cause UI update, which may cause significant performance degradation,
-				// so suppress CollectionChanged event here while loading items heavily.
-
-				// Note that both DataGrid and GridView don't support multi-items changes notification, so here
-				// we have to call BeginBulkOperation to suppress CollectionChanged and call EndBulkOperation
-				// in the end to fire a CollectionChanged event with NotifyCollectionChangedAction.Reset
-				await bulkOperationSemaphore.WaitAsync(addFilesCTS.Token);
+				await bulkOperationSemaphore.WaitAsync(cancellationToken);
 
 				var filter = FilesAndFoldersFilter;
 				var isSemaphoreReleased = false;
@@ -1134,31 +1131,34 @@ namespace Files.App.ViewModels
 
 					var displayedFilesAndFolders = string.IsNullOrEmpty(filter)
 						? filesAndFoldersLocal
-						: await Task.Run(() => filesAndFoldersLocal.Where(x => MatchesFilter(x, filter)).ToList(), addFilesCTS.Token);
+						: await Task.Run(() => filesAndFoldersLocal.Where(x => MatchesFilter(x, filter)).ToList(), cancellationToken);
 
 					await dispatcherQueue.EnqueueOrInvokeAsync(() =>
 					{
 						try
 						{
-							if (addFilesCTS.IsCancellationRequested || FilesAndFoldersFilter != filter)
+							if (cancellationToken.IsCancellationRequested || FilesAndFoldersFilter != filter)
 								return;
 
 							pendingSearchResults.Clear();
 
-							FilesAndFolders.BeginBulkOperation();
-							try
+							if (FilesAndFolders.IsGrouped)
 							{
-								FilesAndFolders.Clear();
-								FilesAndFolders.AddRange(displayedFilesAndFolders);
-
-								if (folderSettings.DirectoryGroupOption != GroupOption.None)
-									OrderGroups();
+								FilesAndFolders.BeginBulkOperation();
+								try
+								{
+									FilesAndFolders.Clear();
+									FilesAndFolders.AddRange(displayedFilesAndFolders);
+									OrderGroups(cancellationToken);
+								}
+								finally
+								{
+									FilesAndFolders.EndBulkOperation();
+								}
 							}
-							finally
+							else
 							{
-								// Trigger CollectionChanged with NotifyCollectionChangedAction.Reset
-								// once loading is completed so that UI can be updated
-								FilesAndFolders.EndBulkOperation();
+								FilesAndFolders.ApplyUngroupedSnapshot(displayedFilesAndFolders);
 							}
 
 							UpdateEmptyTextType();
@@ -1455,12 +1455,12 @@ namespace Files.App.ViewModels
 					loadNonCachedThumbnail = true;
 				}
 
-				// Skip the per-item icon fetch when the preloaded per-extension icon cannot differ from the final icon
-				var preloadedIconIsFinal = item.PreloadedIconData is not null && !item.IsFolder &&
+				// A shared type icon is final for these items, so there is no per-path Shell lookup.
+				var useSharedIcon = !item.IsFolder &&
 					(loadNonCachedThumbnail && FileExtensionHelpers.IsImageFile(item.FileExtension) ||
 					returnIconOnly && !item.IsShortcut && !HasPerFileIcon(item.FileExtension));
 
-				if (result is null && !preloadedIconIsFinal)
+				if (result is null && !useSharedIcon)
 				{
 					// Get icon
 					result = await FileThumbnailHelper.GetIconAsync(
@@ -1468,18 +1468,6 @@ namespace Files.App.ViewModels
 							thumbnailSize,
 							item.IsFolder,
 							IconOptions.ReturnIconOnly);
-
-					cancellationToken.ThrowIfCancellationRequested();
-				}
-				else if (result is null)
-				{
-					// The final icon is the shared per-extension icon; apply it so an image from a previous layout size doesn't linger
-					await dispatcherQueue.EnqueueOrInvokeAsync(async () =>
-					{
-						var image = await iconCacheService.GetIconImageAsync(item.ItemPath, item.FileExtension, item.IsFolder, thumbnailSize);
-						if (image is not null)
-							item.FileImage = image;
-					}, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
 
 					cancellationToken.ThrowIfCancellationRequested();
 				}
@@ -1493,6 +1481,20 @@ namespace Files.App.ViewModels
 						item.IsFolder,
 						(returnIconOnly ? IconOptions.ReturnIconOnly : IconOptions.None));
 
+				cancellationToken.ThrowIfCancellationRequested();
+			}
+
+			if (result is null)
+			{
+				await dispatcherQueue.EnqueueOrInvokeAsync(async () =>
+				{
+					if (cancellationToken.IsCancellationRequested)
+						return;
+
+					var image = await iconCacheService.GetIconImageAsync(item.ItemPath, item.FileExtension, item.IsFolder, thumbnailSize);
+					if (image is not null && !cancellationToken.IsCancellationRequested)
+						item.FileImage = image;
+				}, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
 				cancellationToken.ThrowIfCancellationRequested();
 			}
 
@@ -2153,7 +2155,7 @@ namespace Files.App.ViewModels
 				}
 				else
 				{
-					await RapidAddItemsToCollectionAsync(path);
+					await RapidAddItemsToCollectionAsync(path, isGitRepository: postLoadCallback is not null ? IsValidGitDirectory : null);
 				}
 
 				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete, PreviousDirectory = previousDir, Path = path });
@@ -2174,7 +2176,7 @@ namespace Files.App.ViewModels
 			postLoadCallback?.Invoke();
 		}
 
-		private async Task RapidAddItemsToCollectionAsync(string? path, LibraryItem? library = null)
+		private async Task RapidAddItemsToCollectionAsync(string? path, LibraryItem? library = null, bool? isGitRepository = null)
 		{
 			if (string.IsNullOrEmpty(path))
 				return;
@@ -2183,7 +2185,7 @@ namespace Files.App.ViewModels
 			stopwatch.Start();
 
 			var isRecycleBin = path.StartsWith(Constants.UserEnvironmentPaths.RecycleBinPath, StringComparison.Ordinal);
-			var enumerated = await EnumerateItemsFromStandardFolderAsync(path, addFilesCTS.Token, library);
+			var enumerated = await EnumerateItemsFromStandardFolderAsync(path, addFilesCTS.Token, library, isGitRepository);
 
 			// Hide progressbar after enumeration
 			IsLoadingItems = false;
@@ -2268,7 +2270,7 @@ namespace Files.App.ViewModels
 			}
 		}
 
-		private async Task<int> EnumerateItemsFromStandardFolderAsync(string path, CancellationToken cancellationToken, LibraryItem? library = null)
+		private async Task<int> EnumerateItemsFromStandardFolderAsync(string path, CancellationToken cancellationToken, LibraryItem? library, bool? isGitRepository)
 		{
 			enumeratedCloudSyncStatus = null;
 
@@ -2475,21 +2477,12 @@ namespace Files.App.ViewModels
 				{
 					await Task.Run(async () =>
 					{
-						List<ListedItem> fileList = await Win32StorageEnumerator.ListEntries(path, hFile, findData, cancellationToken, -1, GetPreloadIconSize(), intermediateAction: async (intermediateList) =>
-						{
-							filesAndFolders.AddRange(intermediateList);
-
-							// The stable sort lands new items in final position without reordering visible ones; capped for huge listings
-							if (filesAndFolders.Count <= 10_000)
-								await OrderFilesAndFoldersAsync();
-
-							await ApplyFilesAndFoldersChangesAsync();
-						});
-
-						filesAndFolders.AddRange(fileList);
-
-						await OrderFilesAndFoldersAsync();
-						await ApplyFilesAndFoldersChangesAsync();
+						var fileList = await Win32StorageEnumerator.ListEntries(path, hFile, findData, cancellationToken, -1,
+							isGitRepository,
+							intermediateAction: batch => PublishDirectoryBatchAsync(batch, cancellationToken, isFinal: false));
+						await PublishDirectoryBatchAsync(fileList, cancellationToken, isFinal: true);
+						if (cancellationToken.IsCancellationRequested)
+							return;
 						// Not awaited here: with Low priority these don't run until the UI thread goes idle
 						// after the final list update, which would delay load completion and watcher setup.
 						// The desktop.ini task is awaited before applying the adaptive layout, which reads DesktopIni.
@@ -2501,6 +2494,9 @@ namespace Files.App.ViewModels
 						},
 						Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
 					});
+
+					if (cancellationToken.IsCancellationRequested)
+						return -1;
 
 					// Cache the resolved folder so the post-enum switch reuses it.
 					currentStorageFolder ??= await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path));
@@ -2548,22 +2544,8 @@ namespace Files.App.ViewModels
 						currentStorageFolder,
 						cancellationToken,
 						-1,
-						GetPreloadIconSize(),
-						async (intermediateList) =>
-						{
-							filesAndFolders.AddRange(intermediateList);
-
-							// The stable sort lands new items in final position without reordering visible ones; capped for huge listings
-							if (filesAndFolders.Count <= 10_000)
-								await OrderFilesAndFoldersAsync();
-
-							await ApplyFilesAndFoldersChangesAsync();
-						});
-
-					filesAndFolders.AddRange(finalList);
-
-					await OrderFilesAndFoldersAsync();
-					await ApplyFilesAndFoldersChangesAsync();
+						batch => PublishDirectoryBatchAsync(batch, cancellationToken, isFinal: false));
+					await PublishDirectoryBatchAsync(finalList, cancellationToken, isFinal: true);
 				}, cancellationToken);
 
 				IsLocationUnavailable = false;
@@ -2575,6 +2557,18 @@ namespace Files.App.ViewModels
 
 			if (rootFolder is IPasswordProtectedItem ppiu)
 				ppiu.PasswordRequestedCallback = null;
+		}
+
+		private async Task PublishDirectoryBatchAsync(List<ListedItem> batch, CancellationToken cancellationToken, bool isFinal)
+		{
+			if (cancellationToken.IsCancellationRequested || !isFinal && batch.Count == 0)
+				return;
+
+			filesAndFolders.AddRange(batch);
+			if (isFinal || filesAndFolders.Count <= 10_000)
+				await OrderFilesAndFoldersAsync();
+
+			await ApplyFilesAndFoldersChangesAsync(cancellationToken);
 		}
 
 		private void CheckForSolutionFile()

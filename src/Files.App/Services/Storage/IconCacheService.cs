@@ -10,54 +10,54 @@ namespace Files.App.Services
 {
 	internal sealed class IconCacheService : IIconCacheService
 	{
-		// Dummy path to generate generic icons for folders, executables, and shortcuts.
+		// Dummy path to generate generic icons for files, executables, and shortcuts.
 		private static readonly string _dummyPath = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory)!, "x46696c6573");
 
-		private readonly ConcurrentDictionary<string, byte[]?> _cache = new();
-		private readonly ConcurrentDictionary<string, BitmapImage> _imageCache = new();
+		private readonly ConcurrentDictionary<string, Lazy<Task<byte[]?>>> _cache = new();
+		private readonly ConcurrentDictionary<string, Lazy<Task<BitmapImage?>>> _imageCache = new();
 
-		public async Task<byte[]?> GetIconAsync(string? itemPath, string? extension, bool isFolder, uint size)
+		public Task<byte[]?> GetIconAsync(string? itemPath, string? extension, bool isFolder, uint size)
 		{
-			var key = $"{(isFolder ? ":folder:" : (extension?.ToLowerInvariant() ?? ":noext:"))}:{size}";
-
-			if (_cache.TryGetValue(key, out var cached))
-				return cached;
-
-			// Always use the dummy path so the shell resolves the generic type icon from the
-			// extension alone. This works correctly for all path types (local, MTP, FTP, network,
-			// cloud, etc.) because the cache is keyed by extension anyway, not by item identity.
-			// Folders use a real path so the exact-size extraction succeeds and matches per-item icons.
-			var iconPath = isFolder ? Environment.SystemDirectory : (string.IsNullOrEmpty(extension) ? _dummyPath : _dummyPath + extension);
-
-			var icon = await FileThumbnailHelper.GetIconAsync(
-				iconPath,
-				size,
-				isFolder,
-				IconOptions.ReturnIconOnly);
-
-			_cache.TryAdd(key, icon);
-			return icon;
+			var key = GetKey(extension, isFolder, size);
+			return GetCachedAsync(_cache, key, () =>
+			{
+				// Cache generic icons by type across local, virtual and remote locations.
+				var iconPath = isFolder ? Environment.SystemDirectory : _dummyPath + extension;
+				return FileThumbnailHelper.GetIconAsync(iconPath, size, isFolder, IconOptions.ReturnIconOnly);
+			});
 		}
 
-		public async Task<BitmapImage?> GetIconImageAsync(string? itemPath, string? extension, bool isFolder, uint size)
+		public Task<BitmapImage?> GetIconImageAsync(string? itemPath, string? extension, bool isFolder, uint size)
 		{
-			// BitmapImage has thread affinity, so only the main window's dispatcher may use this cache
+			// BitmapImage has thread affinity, so only the main window's dispatcher may use this cache.
 			if (DispatcherQueue.GetForCurrentThread() is null)
-				return null;
+				return Task.FromResult<BitmapImage?>(null);
 
-			var key = $"{(isFolder ? ":folder:" : (extension?.ToLowerInvariant() ?? ":noext:"))}:{size}";
-			if (_imageCache.TryGetValue(key, out var cached))
-				return cached;
+			var key = GetKey(extension, isFolder, size);
+			return GetCachedAsync(_imageCache, key, async () =>
+			{
+				var data = await GetIconAsync(itemPath, extension, isFolder, size);
+				return data is null ? null : await data.ToBitmapAsync();
+			});
+		}
 
-			var data = await GetIconAsync(itemPath, extension, isFolder, size);
-			if (data is null)
-				return null;
+		private static string GetKey(string? extension, bool isFolder, uint size)
+			=> $"{(isFolder ? ":folder:" : extension?.ToLowerInvariant() ?? ":noext:")}:{size}";
 
-			var image = await data.ToBitmapAsync();
-			if (image is not null)
-				_imageCache.TryAdd(key, image);
-
-			return image;
+		private static async Task<T?> GetCachedAsync<T>(
+			ConcurrentDictionary<string, Lazy<Task<T?>>> cache, string key, Func<Task<T?>> load) where T : class
+		{
+			// Multiple rows becoming visible together share one Shell request and one bitmap decode per type.
+			var request = cache.GetOrAdd(key, static (_, factory) => new Lazy<Task<T?>>(factory), load);
+			try
+			{
+				return await request.Value;
+			}
+			catch
+			{
+				cache.TryRemove(new KeyValuePair<string, Lazy<Task<T?>>>(key, request));
+				throw;
+			}
 		}
 
 		public void Clear()

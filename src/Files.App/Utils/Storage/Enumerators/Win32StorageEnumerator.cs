@@ -16,7 +16,7 @@ namespace Files.App.Utils.Storage
 
 		private static readonly string folderTypeTextLocalized = Strings.Folder.GetLocalizedResource();
 
-		private static readonly IIconCacheService iconCacheService = Ioc.Default.GetRequiredService<IIconCacheService>();
+		private static readonly string fileTypeTextLocalized = Strings.File.GetLocalizedResource();
 
 		public static async Task<List<ListedItem>> ListEntries(
 			string path,
@@ -24,13 +24,13 @@ namespace Files.App.Utils.Storage
 			Win32PInvoke.WIN32_FIND_DATA findData,
 			CancellationToken cancellationToken,
 			int countLimit,
-			uint iconSize,
+			bool? isGitRepository,
 			Func<List<ListedItem>, Task> intermediateAction
 		)
 		{
 			var sampler = new IntervalSampler(500);
-			// Intermediate flushes merge in sorted, so an early first paint costs no reshuffle later
-			var firstBatchSampler = new IntervalSampler(25);
+			const int firstBatchSize = 256;
+			var firstBatchSampler = new IntervalSampler(16);
 			var hasFlushedFirstBatch = false;
 			var tempList = new List<ListedItem>();
 			var count = 0;
@@ -42,7 +42,8 @@ namespace Files.App.Utils.Storage
 			bool showDotFiles = userSettingsService.FoldersSettingsService.ShowDotFiles;
 			bool areAlternateStreamsVisible = userSettingsService.FoldersSettingsService.AreAlternateStreamsVisible;
 
-			var isGitRepo = GitHelpers.IsRepositoryEx(path, out var repoPath) && !string.IsNullOrEmpty(await GitHelpers.GetRepositoryHeadName(repoPath));
+			var isGitRepo = isGitRepository ?? (GitHelpers.IsRepositoryEx(path, out var repoPath) &&
+				!string.IsNullOrEmpty(await GitHelpers.GetRepositoryHeadName(repoPath)));
 			var rawHandle = hFile.DangerousGetHandle();
 
 			try
@@ -63,7 +64,6 @@ namespace Files.App.Utils.Storage
 							if (file is not null)
 							{
 								var filePath = file.ItemPath!;
-								file.PreloadedIconData = await iconCacheService.GetIconAsync(file.ItemPath, file.FileExtension, false, iconSize);
 								tempList.Add(file);
 								++count;
 
@@ -79,7 +79,6 @@ namespace Files.App.Utils.Storage
 								if (folder is not null)
 								{
 									var folderPath = folder.ItemPath!;
-									folder.PreloadedIconData = await iconCacheService.GetIconAsync(folder.ItemPath, null, true, iconSize);
 									tempList.Add(folder);
 									++count;
 
@@ -104,13 +103,14 @@ namespace Files.App.Utils.Storage
 					if (cancellationToken.IsCancellationRequested || count == countLimit)
 						break;
 
-					if (intermediateAction is not null &&
+					if (intermediateAction is not null && tempList.Count > 0 &&
 						(hasFlushedFirstBatch
 							? sampler.CheckNow()
-							: tempList.Count > 0 && firstBatchSampler.CheckNow()))
+							: tempList.Count >= firstBatchSize || firstBatchSampler.CheckNow()))
 					{
 						hasFlushedFirstBatch = true;
 						await intermediateAction(tempList);
+						sampler.Reset();
 
 						// clear the temporary list every time we do an intermediate action
 						tempList.Clear();
@@ -255,8 +255,8 @@ namespace Files.App.Utils.Storage
 			CancellationToken cancellationToken
 		)
 		{
-			var itemPath = Path.Combine(pathRoot, findData.cFileName);
 			var itemName = findData.cFileName;
+			var itemPath = Path.Combine(pathRoot, itemName);
 
 			DateTime itemModifiedDate, itemCreatedDate, itemLastAccessDate;
 
@@ -279,12 +279,11 @@ namespace Files.App.Utils.Storage
 
 			long itemSizeBytes = findData.GetSize();
 			var itemSize = itemSizeBytes.ToSizeString();
-			string itemType = Strings.File.GetLocalizedResource();
-			string? itemFileExtension = null;
+			string itemType = fileTypeTextLocalized;
+			var itemFileExtension = itemName.Contains('.') ? Path.GetExtension(itemName) : null;
 
-			if (findData.cFileName.Contains('.'))
+			if (itemFileExtension is not null)
 			{
-				itemFileExtension = Path.GetExtension(itemPath);
 
 				// Resolve the localized type here (cached by extension) so it's correct from the first paint and sorts right
 				var localizedType = FileTypesHelper.GetLocalizedTypeName(itemFileExtension);
@@ -353,9 +352,9 @@ namespace Files.App.Utils.Storage
 					};
 				}
 			}
-			else if (FileExtensionHelpers.IsShortcutOrUrlFile(findData.cFileName))
+			else if (FileExtensionHelpers.IsShortcutOrUrlFile(itemName))
 			{
-				var isUrl = FileExtensionHelpers.IsWebLinkFile(findData.cFileName);
+				var isUrl = FileExtensionHelpers.IsWebLinkFile(itemName);
 
 				// Listing only needs the data stored in the link file; resolving the target
 				// can block on moved or unreachable targets and is done when the item is opened

@@ -12,7 +12,7 @@ namespace Files.App.Utils.Storage
 	{
 		protected bool isBulkOperationStarted;
 		private readonly object syncRoot = new object();
-		private readonly List<T> collection = [];
+		private List<T> collection = [];
 
 		// When 'GroupOption' is set to 'None' or when a folder is opened, 'GroupedCollection' is assigned 'null' by 'ItemGroupKeySelector'
 		public BulkConcurrentObservableCollection<GroupedCollection<T>>? GroupedCollection { get; private set; }
@@ -406,6 +406,60 @@ namespace Files.App.Utils.Storage
 			}
 
 			UpdateGroups(e);
+		}
+
+		internal void ApplyUngroupedSnapshot(List<T> snapshot)
+		{
+			lock (syncRoot)
+			{
+				// WinUI consumes individual insert notifications. Use them for small, insertion-only changes
+				// so the file list keeps its containers and selection.
+				if (TryInsertSnapshotItems(snapshot))
+					return;
+
+				// Large changes use one reset and reuse the already materialized snapshot.
+				collection = snapshot;
+				OnCollectionChanged(EventArgsCache.ResetCollectionChanged);
+			}
+		}
+
+		private bool TryInsertSnapshotItems(List<T> snapshot)
+		{
+			const int maxIncrementalItems = 16;
+			int additions = snapshot.Count - collection.Count;
+			if (additions < 0 || additions > maxIncrementalItems)
+				return false;
+
+			Span<int> insertionIndices = stackalloc int[maxIncrementalItems];
+			var next = 0;
+			var insertCount = 0;
+			var comparer = EqualityComparer<T>.Default;
+			foreach (var current in collection)
+			{
+				while (next < snapshot.Count && !comparer.Equals(current, snapshot[next]))
+				{
+					if (insertCount == additions)
+						return false;
+
+					insertionIndices[insertCount++] = next++;
+				}
+
+				if (next == snapshot.Count)
+					return false;
+
+				next++;
+			}
+
+			for (var i = 0; i < insertCount; i++)
+			{
+				var index = insertionIndices[i];
+				Insert(index, snapshot[index]);
+			}
+
+			for (; next < snapshot.Count; next++)
+				Add(snapshot[next]);
+
+			return true;
 		}
 
 		public void AddRange(IEnumerable<T> items)

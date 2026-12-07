@@ -222,13 +222,25 @@ namespace Files.App.ViewModels
 			FocusFilterHeader?.Invoke(this, EventArgs.Empty);
 		}
 
-		public async Task SetWorkingDirectoryAsync(string? value)
+		private int workingDirectoryRevision;
+		private Task<(string? Directory, bool HasHead)>? workingDirectoryGitProbe;
+
+		public async Task SetWorkingDirectoryAsync(string? value, bool overlapDirectoryLoad = false)
 		{
 			if (string.IsNullOrWhiteSpace(value))
 				return;
 			
+			var revision = ++workingDirectoryRevision;
 			if (value != WorkingDirectory)
 				FilesAndFoldersFilter = null;
+
+			var pathRoot = FtpHelpers.IsFtpPath(value) ? null : Path.GetPathRoot(value);
+			var gitProbe = Task.Run(async () =>
+			{
+				var directory = GitHelpers.GetGitRepositoryPath(value, pathRoot);
+				var head = await GitHelpers.GetRepositoryHeadName(directory);
+				return (Directory: directory, HasHead: !string.IsNullOrEmpty(head));
+			});
 
 			var isLibrary = false;
 			string? name = null;
@@ -243,7 +255,13 @@ namespace Files.App.ViewModels
 			if (isLibrary || !Path.IsPathRooted(value))
 				workingRoot = currentStorageFolder = null;
 			else if (!Path.IsPathRooted(WorkingDirectory) || Path.GetPathRoot(WorkingDirectory) != Path.GetPathRoot(value))
-				workingRoot = await FilesystemTasks.WrapNullable(() => DriveHelpers.GetRootFromPathAsync(value));
+			{
+				var root = await FilesystemTasks.WrapNullable(() => DriveHelpers.GetRootFromPathAsync(value));
+				if (isDisposed || revision != workingDirectoryRevision)
+					return;
+
+				workingRoot = root;
+			}
 
 			if (value == "Home" || value == "ReleaseNotes" || value == "Settings")
 				currentStorageFolder = null;
@@ -251,23 +269,16 @@ namespace Files.App.ViewModels
 				_ = Task.Run(() => jumpListService.AddFolderAsync(value));
 
 			WorkingDirectory = value;
-
-			string? pathRoot = null;
-			if (!FtpHelpers.IsFtpPath(WorkingDirectory))
+			workingDirectoryGitProbe = gitProbe;
+			if (!overlapDirectoryLoad)
 			{
-				pathRoot = Path.GetPathRoot(WorkingDirectory);
+				var state = await gitProbe;
+				if (isDisposed || revision != workingDirectoryRevision)
+					return;
+
+				GitDirectory = state.Directory;
+				IsValidGitDirectory = state.HasHead;
 			}
-
-			var gitDirectory = await Task.Run(() => GitHelpers.GetGitRepositoryPath(value, pathRoot));
-			if (isDisposed || WorkingDirectory != value)
-				return;
-
-			GitDirectory = gitDirectory;
-			var headName = await GitHelpers.GetRepositoryHeadName(gitDirectory);
-			if (isDisposed || WorkingDirectory != value)
-				return;
-
-			IsValidGitDirectory = !string.IsNullOrEmpty(headName);
 
 			_ = UpdateFolderThumbnailImageSource();
 
@@ -2141,8 +2152,12 @@ namespace Files.App.ViewModels
 
 				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.InProgress });
 
+				var gitProbe = postLoadCallback is not null ? workingDirectoryGitProbe : null;
 				if (path.ToLowerInvariant().EndsWith(ShellLibraryItem.EXTENSION, StringComparison.Ordinal))
 				{
+					if (gitProbe is not null)
+						await ApplyGitProbeAsync(gitProbe, cancellationToken);
+
 					if (App.LibraryManager.TryGetLibrary(path, out var library) && !library.IsEmpty)
 					{
 						var libItem = new LibraryItem(library);
@@ -2152,7 +2167,7 @@ namespace Files.App.ViewModels
 				}
 				else
 				{
-					await RapidAddItemsToCollectionAsync(path, cancellationToken, isGitRepository: postLoadCallback is not null ? IsValidGitDirectory : null);
+					await RapidAddItemsToCollectionAsync(path, cancellationToken, gitProbe: gitProbe);
 				}
 
 				cancellationToken.ThrowIfCancellationRequested();
@@ -2189,7 +2204,16 @@ namespace Files.App.ViewModels
 				postLoadCallback?.Invoke();
 		}
 
-		private async Task RapidAddItemsToCollectionAsync(string? path, CancellationToken cancellationToken, LibraryItem? library = null, bool? isGitRepository = null)
+		private async Task ApplyGitProbeAsync(Task<(string? Directory, bool HasHead)> gitProbe, CancellationToken cancellationToken)
+		{
+			var state = await gitProbe;
+			cancellationToken.ThrowIfCancellationRequested();
+			GitDirectory = state.Directory;
+			IsValidGitDirectory = state.HasHead;
+		}
+
+		private async Task RapidAddItemsToCollectionAsync(string? path, CancellationToken cancellationToken, LibraryItem? library = null,
+			Task<(string? Directory, bool HasHead)>? gitProbe = null)
 		{
 			if (string.IsNullOrEmpty(path))
 				return;
@@ -2199,7 +2223,7 @@ namespace Files.App.ViewModels
 
 			var isRecycleBin = path.StartsWith(Constants.UserEnvironmentPaths.RecycleBinPath, StringComparison.Ordinal);
 			cancellationToken.ThrowIfCancellationRequested();
-			var enumerated = await EnumerateItemsFromStandardFolderAsync(path, cancellationToken, library, isGitRepository);
+			var enumerated = await EnumerateItemsFromStandardFolderAsync(path, cancellationToken, library, gitProbe);
 			cancellationToken.ThrowIfCancellationRequested();
 
 			switch (enumerated)
@@ -2277,7 +2301,8 @@ namespace Files.App.ViewModels
 			}
 		}
 
-		private async Task<int> EnumerateItemsFromStandardFolderAsync(string path, CancellationToken cancellationToken, LibraryItem? library, bool? isGitRepository)
+		private async Task<int> EnumerateItemsFromStandardFolderAsync(string path, CancellationToken cancellationToken, LibraryItem? library,
+			Task<(string? Directory, bool HasHead)>? gitProbe)
 		{
 			enumeratedCloudSyncStatus = null;
 
@@ -2353,6 +2378,19 @@ namespace Files.App.ViewModels
 					IntPtr.Zero,
 					FIND_FIRST_EX_LARGE_FETCH);
 				return (handle, data, handle.IsInvalid ? Marshal.GetLastWin32Error() : 0);
+			}
+
+			if (gitProbe is not null)
+			{
+				try
+				{
+					await ApplyGitProbeAsync(gitProbe, cancellationToken);
+				}
+				catch
+				{
+					hFile?.Dispose();
+					throw;
+				}
 			}
 
 			if (!enumFromStorageFolder && hFile is not null && !hFile.IsInvalid)
@@ -2506,7 +2544,7 @@ namespace Files.App.ViewModels
 					await Task.Run(async () =>
 					{
 						var fileList = await Win32StorageEnumerator.ListEntries(path, hFile, findData, cancellationToken, -1,
-							isGitRepository,
+							isGitRepository: gitProbe is not null ? IsValidGitDirectory : null,
 							intermediateAction: batch => PublishDirectoryBatchAsync(batch, cancellationToken, isFinal: false));
 						await PublishDirectoryBatchAsync(fileList, cancellationToken, isFinal: true);
 						if (cancellationToken.IsCancellationRequested)

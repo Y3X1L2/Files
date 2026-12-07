@@ -544,7 +544,8 @@ namespace Files.App.Views.Layouts
 			{
 				var navigationPath = args.NavPathParam;
 				var previousDir = shellViewModel.WorkingDirectory;
-				await shellViewModel.SetWorkingDirectoryAsync(navigationPath);
+				await shellViewModel.SetWorkingDirectoryAsync(navigationPath,
+					overlapDirectoryLoad: !args.IsLayoutSwitch || previousDir != navigationPath);
 				if (isDisposed || navigationArguments != args)
 					return;
 

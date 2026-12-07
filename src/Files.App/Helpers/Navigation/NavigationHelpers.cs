@@ -11,6 +11,7 @@ using Windows.Storage.Search;
 using Windows.System;
 using WinRT;
 using Windows.Win32;
+using FileAttributes = System.IO.FileAttributes;
 
 namespace Files.App.Helpers
 {
@@ -559,7 +560,7 @@ namespace Files.App.Helpers
 					break;
 
 				case FilesystemItemType.Directory:
-					opened = await OpenDirectory(path, associatedInstance, selectItems, shortcutInfo, forceOpenInNewTab, fileAttributes.HasFlag(System.IO.FileAttributes.Hidden));
+					opened = await OpenDirectory(path, associatedInstance, selectItems, shortcutInfo, forceOpenInNewTab, fileAttributes);
 					break;
 
 				case FilesystemItemType.File:
@@ -601,7 +602,7 @@ namespace Files.App.Helpers
 			return opened;
 		}
 
-		private static async Task<FilesystemResult> OpenDirectory(string path, IShellPage associatedInstance, IEnumerable<string>? selectItems, ShellLinkItem shortcutInfo, bool forceOpenInNewTab, bool isHiddenItem)
+		private static async Task<FilesystemResult> OpenDirectory(string path, IShellPage associatedInstance, IEnumerable<string>? selectItems, ShellLinkItem shortcutInfo, bool forceOpenInNewTab, FileAttributes attributes)
 		{
 			IUserSettingsService UserSettingsService = Ioc.Default.GetRequiredService<IUserSettingsService>();
 
@@ -621,40 +622,70 @@ namespace Files.App.Helpers
 					opened = (FilesystemResult)true;
 				}
 			}
-			else if (isHiddenItem)
+			else if (attributes.HasFlag(FileAttributes.Hidden))
 			{
 				await OpenPath(forceOpenInNewTab, UserSettingsService.FoldersSettingsService.OpenFoldersInNewTab, path, associatedInstance);
 				opened = (FilesystemResult)true;
 			}
 			else
 			{
-				if (associatedInstance.ShellViewModel is not null)
+				string? recentPath = null;
+				bool recentPathIsArchive = false;
+				if (await CanOpenLocalDirectoryAsync(path, attributes))
 				{
-					opened = await associatedInstance.ShellViewModel.GetFolderWithPathFromPathAsync(path)
-						.OnSuccess(async (childFolder) =>
-						{
-							var folder = childFolder!;
-							// Add location to Recent Items List.
-							// File.Exists distinguishes an archive root (real file on disk) from an inner path like "archive.zip\sub".
-							await STATask.RunPooled(() =>
-							{
-								if (folder.Item is SystemStorageFolder ||
-									(folder.Item is ZipStorageFolder && File.Exists(folder.Path)))
-									return WindowsRecentItemsService.Add(folder.Path);
-
-								return false;
-							}, App.Logger);
-						});
+					opened = (FilesystemResult)true;
+					recentPath = path;
 				}
+				else if (associatedInstance.ShellViewModel is { } shellViewModel)
+				{
+					var lookup = await shellViewModel.GetFolderWithPathFromPathAsync(path);
+					opened = lookup;
+					if (lookup.Result is { Item: SystemStorageFolder or ZipStorageFolder } folder)
+					{
+						recentPath = folder.Path;
+						recentPathIsArchive = folder.Item is ZipStorageFolder;
+					}
+				}
+
 				if (!opened)
 					opened = (FilesystemResult)await Task.Run(() => FolderHelpers.CheckFolderAccessWithWin32(path));
 
 				if (opened)
+				{
 					await OpenPath(forceOpenInNewTab, UserSettingsService.FoldersSettingsService.OpenFoldersInNewTab, path, associatedInstance, selectItems);
+					if (recentPath is not null)
+						_ = Task.Run(() => STATask.RunPooled(() =>
+							(!recentPathIsArchive || File.Exists(recentPath)) && WindowsRecentItemsService.Add(recentPath), App.Logger));
+				}
 				else
+				{
 					await Win32Helper.InvokeWin32ComponentAsync(path, associatedInstance);
+				}
 			}
 			return opened;
+		}
+
+		private static Task<bool> CanOpenLocalDirectoryAsync(string path, FileAttributes attributes)
+		{
+			const FileAttributes excluded = FileAttributes.ReparsePoint | FileAttributes.Offline;
+			if (!attributes.HasFlag(FileAttributes.Directory) || (attributes & excluded) != 0 ||
+				path.Length < 3 || path[1] != ':' || !Path.IsPathFullyQualified(path) || ZipStorageFolder.IsZipPath(path))
+			{
+				return Task.FromResult(false);
+			}
+
+			return Task.Run(() =>
+			{
+				try
+				{
+					return new DriveInfo(path).DriveType == System.IO.DriveType.Fixed &&
+						FolderHelpers.CheckFolderAccessWithWin32(path);
+				}
+				catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+				{
+					return false;
+				}
+			});
 		}
 
 		private static async Task<FilesystemResult> OpenFile(string path, IShellPage associatedInstance, ShellLinkItem shortcutInfo, bool openViaApplicationPicker = false, string? args = default)

@@ -1,4 +1,4 @@
-﻿// Copyright (c) Files Community
+// Copyright (c) Files Community
 // Licensed under the MIT License.
 
 namespace Files.App.Data.EventArguments
@@ -7,6 +7,5 @@ namespace Files.App.Data.EventArguments
 	{
 		public ITabBarItemContent? CurrentInstance { get; set; }
 
-		public List<ITabBarItemContent?>? PageInstances { get; set; }
 	}
 }

@@ -1,4 +1,4 @@
-﻿// Copyright (c) Files Community
+// Copyright (c) Files Community
 // SPDX-License-Identifier: MPL-2.0
 
 namespace Files.App.Data.Contexts
@@ -37,19 +37,7 @@ namespace Files.App.Data.Contexts
 		/// </summary>
 		public MultiPanesContext()
 		{
-			ShellPanesPage.CurrentInstanceChanged += Page_CurrentInstanceChanged;
-		}
-
-		private void Page_CurrentInstanceChanged(object? sender, ShellPanesPage? modifiedPage)
-		{
-			if (_mainPanesPage is not null && !_mainPanesPage.IsCurrentInstance)
-			{
-				UpdatePage(null);
-			}
-			else if (modifiedPage is not null && modifiedPage.IsCurrentInstance)
-			{
-				UpdatePage(modifiedPage);
-			}
+			BaseTabBar.ActivePanesChanged += (_, page) => UpdatePage(page);
 		}
 
 		private void Page_ContentChanged(object? sender, TabBarItemParameter e)

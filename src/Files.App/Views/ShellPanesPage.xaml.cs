@@ -244,7 +244,6 @@ namespace Files.App.Views
 				if (ActivePane is not null)
 					ActivePane.IsCurrentInstance = value;
 
-				CurrentInstanceChanged?.Invoke(null, this);
 				if (value)
 					QueueTabFocus();
 			}
@@ -253,7 +252,6 @@ namespace Files.App.Views
 
 		// Events
 
-		public static event EventHandler<ShellPanesPage>? CurrentInstanceChanged;
 		public event EventHandler<TabBarItemParameter>? ContentChanged;
 		public event PropertyChangedEventHandler? PropertyChanged;
 

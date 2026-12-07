@@ -13,9 +13,10 @@ namespace Files.App.UserControls.TabBar
 	/// </summary>
 	public abstract class BaseTabBar : UserControl, ITabBar, INotifyPropertyChanged
 	{
-		protected ITabBarItemContent? CurrentSelectedAppInstance;
+		private ITabBarItemContent? currentInstance;
 
 		public static event EventHandler<ITabBar>? OnLoaded;
+		internal static event EventHandler<ShellPanesPage?>? ActivePanesChanged;
 		public static event PropertyChangedEventHandler? StaticPropertyChanged;
 		public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -52,32 +53,30 @@ namespace Files.App.UserControls.TabBar
 			return null;
 		}
 
-		private void TabView_CurrentInstanceChanged(object? sender, CurrentInstanceChangedEventArgs e)
-		{
-			foreach (ITabBarItemContent? instance in e.PageInstances!)
-			{
-				if (instance is not null)
-				{
-					instance.IsCurrentInstance = instance == e.CurrentInstance;
-				}
-			}
-		}
-
 		protected void TabView_SelectionChanged(object? sender, SelectionChangedEventArgs? e)
 		{
-			if (App.AppModel.TabStripSelectedIndex >= 0 && App.AppModel.TabStripSelectedIndex < Items.Count)
-			{
-				CurrentSelectedAppInstance = GetCurrentSelectedTabInstance();
+			var index = App.AppModel.TabStripSelectedIndex;
+			if (index >= 0 && index < Items.Count)
+				SetCurrentInstance(GetCurrentSelectedTabInstance());
+			else if (Items.Count == 0)
+				SetCurrentInstance(null);
+		}
 
-				if (CurrentSelectedAppInstance is not null)
-				{
-					CurrentInstanceChanged?.Invoke(this, new CurrentInstanceChangedEventArgs()
-					{
-						CurrentInstance = CurrentSelectedAppInstance,
-						PageInstances = GetAllTabInstances()
-					});
-				}
-			}
+		private void SetCurrentInstance(ITabBarItemContent? next)
+		{
+			if (ReferenceEquals(currentInstance, next))
+				return;
+
+			var previous = currentInstance;
+			currentInstance = next;
+			if (previous is not null)
+				previous.IsCurrentInstance = false;
+			if (next is not null)
+				next.IsCurrentInstance = true;
+
+			// Publish one pane change after both tabs have updated their activation state.
+			ActivePanesChanged?.Invoke(this, next as ShellPanesPage);
+			CurrentInstanceChanged?.Invoke(this, new CurrentInstanceChangedEventArgs { CurrentInstance = next });
 		}
 
 		protected void TabView_TabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args)
@@ -88,11 +87,6 @@ namespace Files.App.UserControls.TabBar
 			DispatcherQueue.TryEnqueue(() => CloseTab(tabItem));
 		}
 
-		protected void OnCurrentInstanceChanged(CurrentInstanceChangedEventArgs args)
-		{
-			CurrentInstanceChanged?.Invoke(this, args);
-		}
-
 		protected void NotifyPropertyChanged([CallerMemberName] string propertyName = "")
 		{
 			PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
@@ -100,7 +94,6 @@ namespace Files.App.UserControls.TabBar
 
 		public void TabView_Loaded(object sender, RoutedEventArgs e)
 		{
-			CurrentInstanceChanged += TabView_CurrentInstanceChanged;
 			OnLoaded?.Invoke(null, this);
 		}
 

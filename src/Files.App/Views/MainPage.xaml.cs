@@ -174,7 +174,9 @@ namespace Files.App.Views
 
 		public void TabItemContent_ContentChanged(object? sender, TabBarItemParameter e)
 		{
-			if (SidebarAdaptiveViewModel.PaneHolder is null)
+			// Save navigation in background tabs without refreshing the active tab's controls.
+			DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, AppLifecycleHelper.SaveSessionTabs);
+			if (SidebarAdaptiveViewModel.PaneHolder is null || !ReferenceEquals(sender, SidebarAdaptiveViewModel.PaneHolder))
 				return;
 
 			var paneArgs = e.NavigationParameter as PaneNavigationArguments;
@@ -183,49 +185,49 @@ namespace Files.App.Views
 
 			LoadPaneChanged();
 			UpdateNavToolbarProperties();
-
-			// Save the updated tab list
-			DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, AppLifecycleHelper.SaveSessionTabs);
 		}
 
 
 		public void MultitaskingControl_CurrentInstanceChanged(object? sender, CurrentInstanceChangedEventArgs e)
 		{
-			// Add null check for the event args and CurrentInstance
-			if (e?.CurrentInstance == null)
-				return;
+			if (SidebarAdaptiveViewModel.PaneHolder is { } previous)
+				previous.PropertyChanged -= PaneHolder_PropertyChanged;
 
-			// Safely unsubscribe from previous instance
-			if (SidebarAdaptiveViewModel?.PaneHolder is not null)
-				SidebarAdaptiveViewModel.PaneHolder.PropertyChanged -= PaneHolder_PropertyChanged;
+			var current = e.CurrentInstance as IShellPanesPage;
+			SidebarAdaptiveViewModel.PaneHolder = current;
+			if (current is not null)
+				current.PropertyChanged += PaneHolder_PropertyChanged;
 
-			var navArgs = e.CurrentInstance.TabBarItemParameter?.NavigationParameter;
-
-			if (e.CurrentInstance is IShellPanesPage currentInstance && SidebarAdaptiveViewModel != null)
-			{
-				SidebarAdaptiveViewModel.PaneHolder = currentInstance;
-				SidebarAdaptiveViewModel.PaneHolder.PropertyChanged += PaneHolder_PropertyChanged;
-			}
-
-			SidebarAdaptiveViewModel?.NotifyInstanceRelatedPropertiesChanged((navArgs as PaneNavigationArguments)?.LeftPaneNavPathParam);
-
-			// Safely access nested properties with null checks
-			var statusBarViewModel = SidebarAdaptiveViewModel?.PaneHolder?.ActivePaneOrColumn?.SlimContentPage?.StatusBarViewModel;
-			if (statusBarViewModel is not null)
-				statusBarViewModel.ShowLocals = true;
+			var paneArgs = e.CurrentInstance?.TabBarItemParameter?.NavigationParameter as PaneNavigationArguments;
+			SidebarAdaptiveViewModel.NotifyInstanceRelatedPropertiesChanged(current?.IsLeftPaneActive == true
+				? paneArgs?.LeftPaneNavPathParam
+				: paneArgs?.RightPaneNavPathParam);
+			if (current?.ActivePaneOrColumn?.SlimContentPage?.StatusBarViewModel is { } statusBar)
+				statusBar.ShowLocals = true;
 
 			UpdateNavToolbarProperties();
 			LoadPaneChanged();
 
-			e.CurrentInstance.ContentChanged -= TabItemContent_ContentChanged;
-			e.CurrentInstance.ContentChanged += TabItemContent_ContentChanged;
+			if (e.CurrentInstance is not null)
+			{
+				e.CurrentInstance.ContentChanged -= TabItemContent_ContentChanged;
+				e.CurrentInstance.ContentChanged += TabItemContent_ContentChanged;
+			}
 		}
 
 		private void PaneHolder_PropertyChanged(object? sender, PropertyChangedEventArgs e)
 		{
-			SidebarAdaptiveViewModel.NotifyInstanceRelatedPropertiesChanged(SidebarAdaptiveViewModel.PaneHolder?.ActivePane?.TabBarItemParameter?.NavigationParameter?.ToString());
-			UpdateNavToolbarProperties();
-			LoadPaneChanged();
+			switch (e.PropertyName)
+			{
+				case nameof(IShellPanesPage.ActivePaneOrColumn):
+					SidebarAdaptiveViewModel.NotifyInstanceRelatedPropertiesChanged(SidebarAdaptiveViewModel.PaneHolder?.ActivePane?.TabBarItemParameter?.NavigationParameter?.ToString());
+					UpdateNavToolbarProperties();
+					LoadPaneChanged();
+					break;
+				case nameof(IShellPanesPage.IsMultiPaneActive):
+					LoadPaneChanged();
+					break;
+			}
 		}
 
 		private void ContentPageContext_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -496,8 +498,8 @@ namespace Files.App.Views
 			}
 			else if (e.PropertyName == nameof(ViewModel.SelectedTabItem))
 			{
-			var selectedTab = ViewModel.SelectedTabItem;
-			DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => NavigationHelpers.UpdateWindowTitle(selectedTab));
+				var selectedTab = ViewModel.SelectedTabItem;
+				DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => NavigationHelpers.UpdateWindowTitle(selectedTab));
 				HandleSidebarTabChange();
 			}
 		}
@@ -515,7 +517,11 @@ namespace Files.App.Views
 
 			var savedOffset = _sidebarScrollByTab.GetValueOrDefault(newTab);
 			// Defer to after the flat-tree's tab-state restoration dispatcher work so the content extent has caught up before scrolling.
-			DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => SidebarControl.ScrollToVerticalOffset(savedOffset));
+			DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+			{
+				if (ReferenceEquals(ViewModel.SelectedTabItem, newTab))
+					SidebarControl.ScrollToVerticalOffset(savedOffset);
+			});
 		}
 
 		internal void DetachTabContent(TabBarItem tabItem)

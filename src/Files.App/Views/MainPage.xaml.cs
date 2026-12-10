@@ -41,11 +41,17 @@ namespace Files.App.Views
 		private DispatcherQueueTimer _updateDateDisplayTimer;
 		private WindowMessageMonitor? _titleBarMessageMonitor;
 
-		private const int MountedTabLimit = 3;
+		private const int MountedTabLimit = 16;
 		private readonly LinkedList<TabBarItem> _mountedTabs = new();
 		private TabBarItem? _visibleTab;
 		private readonly Dictionary<TabBarItem, double> _sidebarScrollByTab = new();
 		private TabBarItem? _previousSidebarTab;
+		private Files.App.UserControls.InfoPane? _lastInfoPaneInstance;
+		private string? _lastInfoPaneVisualState;
+		private double _lastVerticalSizePx = double.NaN;
+		private double _lastHorizontalSizePx = double.NaN;
+		private double _lastInfoPaneRootWidth = double.NaN;
+		private double _lastInfoPaneRootHeight = double.NaN;
 
 		[DynamicWindowsRuntimeCast(typeof(MenuFlyout))]
 		public MainPage()
@@ -248,12 +254,12 @@ namespace Files.App.Views
 
 		private void UpdateNavToolbarProperties()
 		{
-			var toolbarViewModel = SidebarAdaptiveViewModel.PaneHolder?.ActivePaneOrColumn!.ToolbarViewModel;
+			var toolbarViewModel = SidebarAdaptiveViewModel.PaneHolder?.ActivePaneOrColumn?.ToolbarViewModel;
 
-			if (NavToolbar is not null)
+			if (NavToolbar is not null && !ReferenceEquals(NavToolbar.ViewModel, toolbarViewModel))
 				NavToolbar.ViewModel = toolbarViewModel;
 
-			if (InnerNavigationToolbar is not null)
+			if (InnerNavigationToolbar is not null && !ReferenceEquals(InnerNavigationToolbar.ViewModel, toolbarViewModel))
 				InnerNavigationToolbar.ViewModel = toolbarViewModel;
 		}
 
@@ -420,29 +426,81 @@ namespace Files.App.Views
 
 		private void UpdatePositioning()
 		{
-			if (InfoPane is null || !ViewModel.ShouldPreviewPaneBeActive)
+			var infoPane = InfoPane;
+			if (!ReferenceEquals(_lastInfoPaneInstance, infoPane))
 			{
-				VisualStateManager.GoToState(this, "InfoPanePositionNone", true);
+				_lastInfoPaneInstance = infoPane;
+				_lastInfoPaneVisualState = null;
+				_lastVerticalSizePx = double.NaN;
+				_lastHorizontalSizePx = double.NaN;
+				_lastInfoPaneRootWidth = double.NaN;
+				_lastInfoPaneRootHeight = double.NaN;
 			}
-			else
+
+			if (infoPane is null || !ViewModel.ShouldPreviewPaneBeActive)
 			{
-				InfoPane.UpdatePosition(RootGrid.ActualWidth, RootGrid.ActualHeight);
-				switch (InfoPane.Position)
+				if (_lastInfoPaneVisualState != "InfoPanePositionNone")
 				{
-					case PreviewPanePositions.None:
-						VisualStateManager.GoToState(this, "InfoPanePositionNone", true);
-						break;
-					case PreviewPanePositions.Right:
-						InfoPaneSizer.ChangeCursor(InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast));
-						InfoPaneColumnDefinition.Width = new(UserSettingsService.InfoPaneSettingsService.VerticalSizePx);
-						VisualStateManager.GoToState(this, "InfoPanePositionRight", true);
-						break;
-					case PreviewPanePositions.Bottom:
-						InfoPaneSizer.ChangeCursor(InputSystemCursor.Create(InputSystemCursorShape.SizeNorthSouth));
-						InfoPaneRowDefinition.Height = new(UserSettingsService.InfoPaneSettingsService.HorizontalSizePx);
-						VisualStateManager.GoToState(this, "InfoPanePositionBottom", true);
-						break;
+					VisualStateManager.GoToState(this, "InfoPanePositionNone", true);
+					_lastInfoPaneVisualState = "InfoPanePositionNone";
+					_lastVerticalSizePx = double.NaN;
+					_lastHorizontalSizePx = double.NaN;
 				}
+				return;
+			}
+
+			var rootWidth = RootGrid.ActualWidth;
+			var rootHeight = RootGrid.ActualHeight;
+			if (_lastInfoPaneRootWidth != rootWidth || _lastInfoPaneRootHeight != rootHeight)
+			{
+				infoPane.UpdatePosition(rootWidth, rootHeight);
+				_lastInfoPaneRootWidth = rootWidth;
+				_lastInfoPaneRootHeight = rootHeight;
+			}
+
+			switch (infoPane.Position)
+			{
+				case PreviewPanePositions.None:
+					if (_lastInfoPaneVisualState != "InfoPanePositionNone")
+					{
+						VisualStateManager.GoToState(this, "InfoPanePositionNone", true);
+						_lastInfoPaneVisualState = "InfoPanePositionNone";
+					}
+					break;
+				case PreviewPanePositions.Right:
+					var verticalSizePx = UserSettingsService.InfoPaneSettingsService.VerticalSizePx;
+					var rightStateChanged = _lastInfoPaneVisualState != "InfoPanePositionRight";
+					if (rightStateChanged)
+						InfoPaneSizer.ChangeCursor(InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast));
+					if (rightStateChanged || _lastVerticalSizePx != verticalSizePx)
+					{
+						InfoPaneColumnDefinition.Width = new(verticalSizePx);
+						_lastVerticalSizePx = verticalSizePx;
+					}
+					if (rightStateChanged)
+					{
+						VisualStateManager.GoToState(this, "InfoPanePositionRight", true);
+						_lastInfoPaneVisualState = "InfoPanePositionRight";
+						_lastHorizontalSizePx = double.NaN;
+					}
+					break;
+				case PreviewPanePositions.Bottom:
+					var horizontalSizePx = UserSettingsService.InfoPaneSettingsService.HorizontalSizePx;
+					var bottomStateChanged = _lastInfoPaneVisualState != "InfoPanePositionBottom";
+					if (bottomStateChanged)
+						InfoPaneSizer.ChangeCursor(InputSystemCursor.Create(InputSystemCursorShape.SizeNorthSouth));
+					if (bottomStateChanged || _lastHorizontalSizePx != horizontalSizePx)
+					{
+						InfoPaneRowDefinition.Height = new(horizontalSizePx);
+						_lastHorizontalSizePx = horizontalSizePx;
+					}
+					if (bottomStateChanged)
+					{
+						VisualStateManager.GoToState(this, "InfoPanePositionBottom", true);
+						_lastInfoPaneVisualState = "InfoPanePositionBottom";
+						_lastVerticalSizePx = double.NaN;
+					}
+					break;
 			}
 		}
 
@@ -451,10 +509,14 @@ namespace Files.App.Views
 			switch (InfoPane?.Position)
 			{
 				case PreviewPanePositions.Right:
-					UserSettingsService.InfoPaneSettingsService.VerticalSizePx = InfoPane.ActualWidth;
+					var width = InfoPane.ActualWidth;
+					UserSettingsService.InfoPaneSettingsService.VerticalSizePx = width;
+					_lastVerticalSizePx = width;
 					break;
 				case PreviewPanePositions.Bottom:
-					UserSettingsService.InfoPaneSettingsService.HorizontalSizePx = InfoPane.ActualHeight;
+					var height = InfoPane.ActualHeight;
+					UserSettingsService.InfoPaneSettingsService.HorizontalSizePx = height;
+					_lastHorizontalSizePx = height;
 					break;
 			}
 
@@ -475,12 +537,18 @@ namespace Files.App.Views
 		{
 			try
 			{
-				var isHomePage = !(SidebarAdaptiveViewModel.PaneHolder?.ActivePane?.InstanceViewModel?.IsPageTypeNotHome ?? false);
-				var isReleaseNotesPage = SidebarAdaptiveViewModel.PaneHolder?.ActivePane?.InstanceViewModel?.IsPageTypeReleaseNotes ?? false;
-				var isSettingsPage = SidebarAdaptiveViewModel.PaneHolder?.ActivePane?.InstanceViewModel?.IsPageTypeSettings ?? false;
-				var isMultiPane = SidebarAdaptiveViewModel.PaneHolder?.IsMultiPaneActive ?? false;
-				var isBigEnough = !App.AppModel.IsMainWindowClosed &&
-					(MainWindow.Instance.Bounds.Width > 450 && MainWindow.Instance.Bounds.Height > 450 || RootGrid.ActualWidth > 700 && MainWindow.Instance.Bounds.Height > 360);
+				var paneHolder = SidebarAdaptiveViewModel.PaneHolder;
+				var instanceViewModel = paneHolder?.ActivePane?.InstanceViewModel;
+				var isHomePage = !(instanceViewModel?.IsPageTypeNotHome ?? false);
+				var isReleaseNotesPage = instanceViewModel?.IsPageTypeReleaseNotes ?? false;
+				var isSettingsPage = instanceViewModel?.IsPageTypeSettings ?? false;
+				var isMultiPane = paneHolder?.IsMultiPaneActive ?? false;
+				var isBigEnough = false;
+				if (!App.AppModel.IsMainWindowClosed)
+				{
+					var bounds = MainWindow.Instance.Bounds;
+					isBigEnough = (bounds.Width > 450 && bounds.Height > 450) || (RootGrid.ActualWidth > 700 && bounds.Height > 360);
+				}
 
 				ViewModel.ShouldPreviewPaneBeDisplayed = ((!isHomePage && !isReleaseNotesPage && !isSettingsPage) || isMultiPane) && isBigEnough;
 				ViewModel.ShouldPreviewPaneBeActive = UserSettingsService.InfoPaneSettingsService.IsInfoPaneEnabled && ViewModel.ShouldPreviewPaneBeDisplayed;
@@ -521,8 +589,9 @@ namespace Files.App.Views
 
 		private void HandleSidebarTabChange()
 		{
+			var currentOffset = SidebarControl.VerticalScrollOffset;
 			if (_previousSidebarTab is not null)
-				_sidebarScrollByTab[_previousSidebarTab] = SidebarControl.VerticalScrollOffset;
+				_sidebarScrollByTab[_previousSidebarTab] = currentOffset;
 
 			var newTab = ViewModel.SelectedTabItem;
 			_previousSidebarTab = newTab;
@@ -531,10 +600,14 @@ namespace Files.App.Views
 				return;
 
 			var savedOffset = _sidebarScrollByTab.GetValueOrDefault(newTab);
+			if (Math.Abs(currentOffset - savedOffset) < 0.5)
+				return;
+
 			// Defer to after the flat-tree's tab-state restoration dispatcher work so the content extent has caught up before scrolling.
 			DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
 			{
-				if (ReferenceEquals(ViewModel.SelectedTabItem, newTab))
+				if (ReferenceEquals(ViewModel.SelectedTabItem, newTab) &&
+					Math.Abs(SidebarControl.VerticalScrollOffset - savedOffset) >= 0.5)
 					SidebarControl.ScrollToVerticalOffset(savedOffset);
 			});
 		}

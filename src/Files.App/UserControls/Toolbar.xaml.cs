@@ -25,6 +25,16 @@ namespace Files.App.UserControls
 		private readonly IAddItemService addItemService = Ioc.Default.GetRequiredService<IAddItemService>();
 		private readonly DispatcherQueueTimer toolbarRefreshTimer;
 		private readonly IContentPageContext PageContext = Ioc.Default.GetRequiredService<IContentPageContext>();
+		private CurrentInstanceViewModel? subscribedInstanceViewModel;
+		private readonly Dictionary<CommandCodes, string> commandSectionCache = [];
+		private readonly (IRichCommand Command, string ContextId)[] contextualCommands;
+		private readonly HashSet<string> activeContexts = new(StringComparer.Ordinal);
+		private readonly List<string> renderedContextIds = [];
+		private readonly List<string> nextVisibleContextIds = [];
+		private readonly List<(AppBarButton Button, CommandGroup Group)> trackedGroupButtons = [];
+		private Dictionary<string, List<ToolbarItemSettingsEntry>>? cachedToolbarItemsByContext;
+		private int customToolbarItemsVersion;
+		private int renderedCustomToolbarItemsVersion = -1;
 		private UserControls.Menus.FileTagsContextMenu? editTagsMenu;
 		private OpenWithMenu? openWithMenu;
 		private int openWithFlyoutRequestId;
@@ -39,15 +49,53 @@ namespace Files.App.UserControls
 		public Toolbar()
 		{
 			toolbarRefreshTimer = DispatcherQueue.GetForCurrentThread().CreateTimer();
+			contextualCommands = InitializeCommandSectionCache();
 			InitializeComponent();
 			Loaded += Toolbar_Loaded;
 			Unloaded += Toolbar_Unloaded;
 		}
 
+		private (IRichCommand Command, string ContextId)[] InitializeCommandSectionCache()
+		{
+			var contextual = new List<(IRichCommand Command, string ContextId)>();
+			foreach (var cmd in Commands)
+			{
+				if (cmd.Code is CommandCodes.None)
+					continue;
+
+				var sectionId = ToolbarItemDescriptor.ResolveToolbarSectionId(cmd.Code.ToString(), Commands);
+				commandSectionCache[cmd.Code] = sectionId;
+
+				if (sectionId is not ToolbarDefaultsTemplate.AlwaysVisibleContextId
+					and not ToolbarDefaultsTemplate.OtherContextsContextId)
+				{
+					contextual.Add((cmd, sectionId));
+				}
+			}
+
+			return [.. contextual];
+		}
+
+		private void SubscribeToInstanceViewModel(CurrentInstanceViewModel? instanceViewModel)
+		{
+			if (ReferenceEquals(subscribedInstanceViewModel, instanceViewModel))
+				return;
+
+			if (subscribedInstanceViewModel is not null)
+				subscribedInstanceViewModel.PropertyChanged -= InstanceViewModel_PropertyChanged;
+
+			subscribedInstanceViewModel = instanceViewModel;
+
+			if (subscribedInstanceViewModel is not null)
+				subscribedInstanceViewModel.PropertyChanged += InstanceViewModel_PropertyChanged;
+		}
+
 		private void Toolbar_Loaded(object sender, RoutedEventArgs e)
 		{
+			SubscribeToInstanceViewModel(ViewModel?.InstanceViewModel);
 			App.AppModel.PropertyChanged += AppModel_PropertyChanged;
-			foreach (var cmd in Commands) cmd.PropertyChanged += Command_PropertyChanged;
+			for (int i = 0; i < contextualCommands.Length; i++)
+				contextualCommands[i].Command.PropertyChanged += Command_PropertyChanged;
 			RequestToolbarRefresh(true);
 			UserSettingsService.AppearanceSettingsService.PropertyChanged += AppearanceSettings_PropertyChanged;
 		}
@@ -55,13 +103,25 @@ namespace Files.App.UserControls
 		private void Toolbar_Unloaded(object sender, RoutedEventArgs e)
 		{
 			toolbarRefreshTimer.Stop();
+			SubscribeToInstanceViewModel(null);
 			App.AppModel.PropertyChanged -= AppModel_PropertyChanged;
-			foreach (var cmd in Commands) cmd.PropertyChanged -= Command_PropertyChanged;
+			for (int i = 0; i < contextualCommands.Length; i++)
+				contextualCommands[i].Command.PropertyChanged -= Command_PropertyChanged;
 			DetachToggleButtons();
+			trackedGroupButtons.Clear();
+			renderedContextIds.Clear();
+			nextVisibleContextIds.Clear();
+			activeContexts.Clear();
+			cachedToolbarItemsByContext = null;
+			renderedCustomToolbarItemsVersion = -1;
 			UserSettingsService.AppearanceSettingsService.PropertyChanged -= AppearanceSettings_PropertyChanged;
 			if (editTagsMenu is not null)
+			{
 				editTagsMenu.TagsChanged -= EditTagsMenu_TagsChanged;
+				editTagsMenu = null;
+			}
 			openWithMenu?.Dispose();
+			openWithMenu = null;
 		}
 
 		private void AppModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -77,11 +137,10 @@ namespace Files.App.UserControls
 
 		partial void OnViewModelChanged(NavigationToolbarViewModel? newValue)
 		{
+			SubscribeToInstanceViewModel(newValue?.InstanceViewModel);
+
 			if (newValue?.InstanceViewModel is not null)
-			{
-				newValue.InstanceViewModel.PropertyChanged += InstanceViewModel_PropertyChanged;
-				RequestToolbarRefresh(true);
-			}
+				RequestToolbarRefresh(false);
 		}
 
 		private void Command_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -90,8 +149,8 @@ namespace Files.App.UserControls
 				|| cmd.Code is CommandCodes.None || !cmd.IsAccessibleGlobally)
 				return;
 
-			var contextId = ToolbarItemDescriptor.ResolveToolbarSectionId(cmd.Code.ToString(), Commands);
-			if (contextId is ToolbarDefaultsTemplate.AlwaysVisibleContextId or ToolbarDefaultsTemplate.OtherContextsContextId)
+			if (!commandSectionCache.TryGetValue(cmd.Code, out var contextId)
+				|| contextId is ToolbarDefaultsTemplate.AlwaysVisibleContextId or ToolbarDefaultsTemplate.OtherContextsContextId)
 				return;
 
 			// Debouncing in RequestToolbarRefresh() coalesces rapid IsExecutable changes,
@@ -111,7 +170,11 @@ namespace Files.App.UserControls
 		private void AppearanceSettings_PropertyChanged(object? sender, PropertyChangedEventArgs e)
 		{
 			if (e.PropertyName is nameof(IAppearanceSettingsService.CustomToolbarItems))
+			{
+				cachedToolbarItemsByContext = null;
+				customToolbarItemsVersion++;
 				RequestToolbarRefresh(true);
+			}
 		}
 
 		private async void EditTagsMenu_TagsChanged(object? sender, EventArgs e)
@@ -141,17 +204,37 @@ namespace Files.App.UserControls
 			if (App.AppModel.IsMainWindowClosed || !IsLoaded || ContextCommandBar is null)
 				return;
 
-			DetachToggleButtons();
-			ContextCommandBar.PrimaryCommands.Clear();
+			UpdateActiveToolbarContexts();
+			var itemsByContext = cachedToolbarItemsByContext
+				??= ToolbarDefaultsTemplate.ResolveToolbarItemsByContext(UserSettingsService.AppearanceSettingsService);
 
-			var active = GetActiveToolbarContexts();
-			var itemsByContext = ToolbarDefaultsTemplate.ResolveToolbarItemsByContext(UserSettingsService.AppearanceSettingsService);
-
+			nextVisibleContextIds.Clear();
 			foreach (var contextId in ToolbarDefaultsTemplate.ContextOrder)
 			{
-				if (!itemsByContext.TryGetValue(contextId, out var entries) || entries.Count == 0
-					|| !ShouldShowContext(contextId, active))
-					continue;
+				if (itemsByContext.TryGetValue(contextId, out var entries)
+					&& entries.Count > 0
+					&& ShouldShowContext(contextId, activeContexts))
+				{
+					nextVisibleContextIds.Add(contextId);
+				}
+			}
+
+			if (ContextCommandBar.PrimaryCommands.Count > 0
+				&& renderedCustomToolbarItemsVersion == customToolbarItemsVersion
+				&& AreContextListsEqual(renderedContextIds, nextVisibleContextIds))
+			{
+				RefreshTrackedGroupButtons();
+				return;
+			}
+
+			DetachToggleButtons();
+			trackedGroupButtons.Clear();
+			ContextCommandBar.PrimaryCommands.Clear();
+
+			for (int c = 0; c < nextVisibleContextIds.Count; c++)
+			{
+				var contextId = nextVisibleContextIds[c];
+				var entries = itemsByContext[contextId];
 
 				if (contextId != ToolbarDefaultsTemplate.AlwaysVisibleContextId)
 					ContextCommandBar.PrimaryCommands.Add(new AppBarSeparator());
@@ -169,26 +252,78 @@ namespace Files.App.UserControls
 			}
 
 			UpdateCommandBarSeparatorVisibility(ContextCommandBar.PrimaryCommands);
+
+			renderedContextIds.Clear();
+			renderedContextIds.AddRange(nextVisibleContextIds);
+			renderedCustomToolbarItemsVersion = customToolbarItemsVersion;
 		}
 
-		private HashSet<string> GetActiveToolbarContexts()
+		private void UpdateActiveToolbarContexts()
 		{
-			var active = new HashSet<string>(StringComparer.Ordinal) { ToolbarDefaultsTemplate.AlwaysVisibleContextId };
-			foreach (var cmd in Commands)
+			activeContexts.Clear();
+			activeContexts.Add(ToolbarDefaultsTemplate.AlwaysVisibleContextId);
+			bool isRecycleBin = ViewModel?.InstanceViewModel?.IsPageTypeRecycleBin == true;
+
+			for (int i = 0; i < contextualCommands.Length; i++)
 			{
-				if (cmd.Code is CommandCodes.None || !cmd.IsAccessibleGlobally || !cmd.IsExecutable) continue;
-				var ctxId = ToolbarItemDescriptor.ResolveToolbarSectionId(cmd.Code.ToString(), Commands);
-				if (ctxId == ToolbarDefaultsTemplate.RecycleBinContextId && ViewModel?.InstanceViewModel?.IsPageTypeRecycleBin != true)
+				var (cmd, ctxId) = contextualCommands[i];
+				if (!cmd.IsAccessibleGlobally || !cmd.IsExecutable)
 					continue;
-				active.Add(ctxId);
+				if (ctxId == ToolbarDefaultsTemplate.RecycleBinContextId && !isRecycleBin)
+					continue;
+
+				activeContexts.Add(ctxId);
 			}
-			return active;
 		}
 
-		private static bool ShouldShowContext(string contextId, ISet<string> active)
+		private static bool ShouldShowContext(string contextId, HashSet<string> active)
 			=> contextId == ToolbarDefaultsTemplate.OtherContextsContextId
-				? !active.Any(c => c is not ToolbarDefaultsTemplate.AlwaysVisibleContextId and not ToolbarDefaultsTemplate.OtherContextsContextId)
+				? active.Count == 1 && active.Contains(ToolbarDefaultsTemplate.AlwaysVisibleContextId)
 				: active.Contains(contextId);
+
+		private static bool AreContextListsEqual(List<string> first, List<string> second)
+		{
+			if (first.Count != second.Count)
+				return false;
+
+			for (int i = 0; i < first.Count; i++)
+			{
+				if (!string.Equals(first[i], second[i], StringComparison.Ordinal))
+					return false;
+			}
+
+			return true;
+		}
+
+		private void RefreshTrackedGroupButtons()
+		{
+			for (int i = 0; i < trackedGroupButtons.Count; i++)
+			{
+				var (button, group) = trackedGroupButtons[i];
+				button.IsEnabled = IsCommandGroupEnabled(group);
+			}
+		}
+
+		private bool IsCommandGroupEnabled(CommandGroup group)
+		{
+			if (group is EditTagsCommandGroup)
+			{
+				return PageContext.SelectedItems.Count > 0
+					&& PageContext.PageType is not ContentPageTypes.Home
+						and not ContentPageTypes.RecycleBin
+						and not ContentPageTypes.None;
+			}
+
+			var codes = group.Commands;
+			for (int i = 0; i < codes.Count; i++)
+			{
+				var code = codes[i];
+				if (code is not CommandCodes.None && Commands[code].IsExecutable)
+					return true;
+			}
+
+			return false;
+		}
 
 		[DynamicWindowsRuntimeCast(typeof(Style))]
 		private ICommandBarElement? CreateToolbarElement(ToolbarItemSettingsEntry entry)
@@ -220,10 +355,6 @@ namespace Files.App.UserControls
 						editTagsMenu.TagsChanged += EditTagsMenu_TagsChanged;
 					}
 					btn.Flyout = editTagsMenu;
-					btn.IsEnabled = PageContext.SelectedItems.Count > 0
-						&& PageContext.PageType is not ContentPageTypes.Home
-							and not ContentPageTypes.RecycleBin
-							and not ContentPageTypes.None;
 				}
 				else
 				{
@@ -246,9 +377,10 @@ namespace Files.App.UserControls
 							Debug.WriteLine(ex);
 						}
 					};
-
-					btn.IsEnabled = group.Commands.Any(c => c is not CommandCodes.None && Commands[c].IsExecutable);
 				}
+
+				btn.IsEnabled = IsCommandGroupEnabled(group);
+				trackedGroupButtons.Add((btn, group));
 
 				btn.Style = (Style)Resources["ToolBarAppBarButtonFlyoutStyle"];
 

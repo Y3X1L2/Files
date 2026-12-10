@@ -48,6 +48,10 @@ namespace Files.App.Views.Layouts
 
 		private DispatcherQueueTimer? _autoFitColumnsTimer;
 		private NavigationArguments? _pendingParentLayout;
+		private bool _isZoomViewChangeHooked;
+		private InputSystemCursor? _sizeWestEastCursor;
+		private SortOption? _lastSortOption;
+		private SortDirection? _lastSortDirection;
 
 		// Properties
 
@@ -208,38 +212,56 @@ namespace Files.App.Views.Layouts
 				return;
 
 			ApplyDirectoryColumns(ParentShellPageInstance!.GetRequiredShellViewModel());
-			RootGrid_SizeChanged(null, null);
 		}
 
 		private void ApplyDirectoryColumns(ShellViewModel shellViewModel)
 		{
 			currentIconSize = LayoutSizeKindHelper.GetIconSize(FolderLayoutModes.DetailsView);
+			var iconLength = new GridLength(currentIconSize + 4);
+			if (ColumnsViewModel.IconColumn.UserLength != iconLength)
+				ColumnsViewModel.IconColumn.UserLength = iconLength;
 
-			if (FolderSettings?.ColumnsViewModel is not null)
+			if (FolderSettings?.ColumnsViewModel is { } sourceColumns)
 			{
-				// Don't assign the columns view model directly, instead update each property individually using the Update method.
+				// Don't assign the columns view model directly, instead update each property individually.
 				// This is done to workaround a bug where CsWinRT doesn't properly track the memory of the object so that
 				// an invalid memory access can occur when the object is moved.
 				// See https://github.com/microsoft/CsWinRT/issues/1834.
-				ColumnsViewModel.DateCreatedColumn.Update(FolderSettings.ColumnsViewModel.DateCreatedColumn);
-				ColumnsViewModel.DateDeletedColumn.Update(FolderSettings.ColumnsViewModel.DateDeletedColumn);
-				ColumnsViewModel.DateModifiedColumn.Update(FolderSettings.ColumnsViewModel.DateModifiedColumn);
-				ColumnsViewModel.IconColumn.Update(FolderSettings.ColumnsViewModel.IconColumn);
-				ColumnsViewModel.ItemTypeColumn.Update(FolderSettings.ColumnsViewModel.ItemTypeColumn);
-				ColumnsViewModel.NameColumn.Update(FolderSettings.ColumnsViewModel.NameColumn);
-				ColumnsViewModel.PathColumn.Update(FolderSettings.ColumnsViewModel.PathColumn);
-				ColumnsViewModel.OriginalPathColumn.Update(FolderSettings.ColumnsViewModel.OriginalPathColumn);
-				ColumnsViewModel.SizeColumn.Update(FolderSettings.ColumnsViewModel.SizeColumn);
-				ColumnsViewModel.StatusColumn.Update(FolderSettings.ColumnsViewModel.StatusColumn);
-				ColumnsViewModel.TagColumn.Update(FolderSettings.ColumnsViewModel.TagColumn);
-				ColumnsViewModel.GitStatusColumn.Update(FolderSettings.ColumnsViewModel.GitStatusColumn);
-				ColumnsViewModel.GitLastCommitDateColumn.Update(FolderSettings.ColumnsViewModel.GitLastCommitDateColumn);
-				ColumnsViewModel.GitLastCommitMessageColumn.Update(FolderSettings.ColumnsViewModel.GitLastCommitMessageColumn);
-				ColumnsViewModel.GitCommitAuthorColumn.Update(FolderSettings.ColumnsViewModel.GitCommitAuthorColumn);
-				ColumnsViewModel.GitLastCommitShaColumn.Update(FolderSettings.ColumnsViewModel.GitLastCommitShaColumn);
+				// Skip unchanged values and keep page-type IsHidden state owned by FilesystemViewModel_PageTypeUpdated.
+				UpdateColumnIfChanged(ColumnsViewModel.DateCreatedColumn, sourceColumns.DateCreatedColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.DateDeletedColumn, sourceColumns.DateDeletedColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.DateModifiedColumn, sourceColumns.DateModifiedColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.ItemTypeColumn, sourceColumns.ItemTypeColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.NameColumn, sourceColumns.NameColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.PathColumn, sourceColumns.PathColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.OriginalPathColumn, sourceColumns.OriginalPathColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.SizeColumn, sourceColumns.SizeColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.StatusColumn, sourceColumns.StatusColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.TagColumn, sourceColumns.TagColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.GitStatusColumn, sourceColumns.GitStatusColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.GitLastCommitDateColumn, sourceColumns.GitLastCommitDateColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.GitLastCommitMessageColumn, sourceColumns.GitLastCommitMessageColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.GitCommitAuthorColumn, sourceColumns.GitCommitAuthorColumn);
+				UpdateColumnIfChanged(ColumnsViewModel.GitLastCommitShaColumn, sourceColumns.GitLastCommitShaColumn);
 			}
 
-			shellViewModel.EnabledGitProperties = GetEnabledGitProperties(ColumnsViewModel);
+			var enabledGitProperties = GetEnabledGitProperties(ColumnsViewModel);
+			if (shellViewModel.EnabledGitProperties != enabledGitProperties)
+				shellViewModel.EnabledGitProperties = enabledGitProperties;
+		}
+
+		private static void UpdateColumnIfChanged(DetailsLayoutColumnItem target, DetailsLayoutColumnItem source)
+		{
+			if (target.NormalMaxLength != source.NormalMaxLength)
+				target.NormalMaxLength = source.NormalMaxLength;
+			if (target.UserCollapsed != source.UserCollapsed)
+				target.UserCollapsed = source.UserCollapsed;
+			if (target.IsResizable != source.IsResizable)
+				target.IsResizable = source.IsResizable;
+			if (target.NormalMinLength != source.NormalMinLength)
+				target.NormalMinLength = source.NormalMinLength;
+			if (target.UserLength != source.UserLength)
+				target.UserLength = source.UserLength;
 		}
 
 		protected override void OnNavigatingFrom(NavigatingCancelEventArgs e)
@@ -263,7 +285,13 @@ namespace Files.App.Views.Layouts
 
 		public override void Dispose()
 		{
+			_pendingParentLayout = null;
 			Bindings.StopTracking();
+			if (_isZoomViewChangeHooked)
+			{
+				RootGridZoom.ViewChangeStarted -= RootGridZoom_ViewChangeStarted;
+				_isZoomViewChangeHooked = false;
+			}
 			if (FolderSettings is { } folderSettings)
 			{
 				folderSettings.LayoutModeChangeRequested -= FolderSettings_LayoutModeChangeRequested;
@@ -349,12 +377,16 @@ namespace Files.App.Views.Layouts
 			}
 
 			// Set the width of the icon column. The value is increased by 4px to account for icon overlays.
-			ColumnsViewModel.IconColumn.UserLength = new GridLength(LayoutSizeKindHelper.GetIconSize(FolderLayoutModes.DetailsView) + 4);
+			var iconLength = new GridLength(LayoutSizeKindHelper.GetIconSize(FolderLayoutModes.DetailsView) + 4);
+			if (ColumnsViewModel.IconColumn.UserLength != iconLength)
+				ColumnsViewModel.IconColumn.UserLength = iconLength;
 
 			// Compact rows use a -2px ItemContainer margin, so the header checkbox needs an extra
 			// left offset to stay aligned with row checkboxes.
-			var leftOffset = UserSettingsService.LayoutSettingsService.DetailsViewSize == DetailsViewSizeKind.Compact ? -4 : 0;
-			SelectAllCheckbox.Margin = new Thickness(leftOffset, 14, 0, 0);
+			var leftOffset = size == DetailsViewSizeKind.Compact ? -4 : 0;
+			var checkboxMargin = new Thickness(leftOffset, 14, 0, 0);
+			if (SelectAllCheckbox.Margin != checkboxMargin)
+				SelectAllCheckbox.Margin = checkboxMargin;
 		}
 
 		private void FileList_LayoutUpdated(object? sender, object e)
@@ -379,59 +411,63 @@ namespace Files.App.Views.Layouts
 			var folderSettings = FolderSettings
 				?? throw new InvalidOperationException("The details layout does not have folder settings.");
 
-			NameHeader.ColumnSortOption = folderSettings.DirectorySortOption == SortOption.Name ? folderSettings.DirectorySortDirection : null;
-			TagHeader.ColumnSortOption = folderSettings.DirectorySortOption == SortOption.FileTag ? folderSettings.DirectorySortDirection : null;
-			PathHeader.ColumnSortOption = folderSettings.DirectorySortOption == SortOption.Path ? folderSettings.DirectorySortDirection : null;
-			OriginalPathHeader.ColumnSortOption = folderSettings.DirectorySortOption == SortOption.OriginalFolder ? folderSettings.DirectorySortDirection : null;
-			DateDeletedHeader.ColumnSortOption = folderSettings.DirectorySortOption == SortOption.DateDeleted ? folderSettings.DirectorySortDirection : null;
-			DateModifiedHeader.ColumnSortOption = folderSettings.DirectorySortOption == SortOption.DateModified ? folderSettings.DirectorySortDirection : null;
-			DateCreatedHeader.ColumnSortOption = folderSettings.DirectorySortOption == SortOption.DateCreated ? folderSettings.DirectorySortDirection : null;
-			FileTypeHeader.ColumnSortOption = folderSettings.DirectorySortOption == SortOption.FileType ? folderSettings.DirectorySortDirection : null;
-			ItemSizeHeader.ColumnSortOption = folderSettings.DirectorySortOption == SortOption.Size ? folderSettings.DirectorySortDirection : null;
-			SyncStatusHeader.ColumnSortOption = folderSettings.DirectorySortOption == SortOption.SyncStatus ? folderSettings.DirectorySortDirection : null;
+			var sortOption = folderSettings.DirectorySortOption;
+			var sortDirection = folderSettings.DirectorySortDirection;
+			if (_lastSortOption == sortOption && _lastSortDirection == sortDirection)
+				return;
+
+			_lastSortOption = sortOption;
+			_lastSortDirection = sortDirection;
+
+			NameHeader.ColumnSortOption = sortOption == SortOption.Name ? sortDirection : null;
+			TagHeader.ColumnSortOption = sortOption == SortOption.FileTag ? sortDirection : null;
+			PathHeader.ColumnSortOption = sortOption == SortOption.Path ? sortDirection : null;
+			OriginalPathHeader.ColumnSortOption = sortOption == SortOption.OriginalFolder ? sortDirection : null;
+			DateDeletedHeader.ColumnSortOption = sortOption == SortOption.DateDeleted ? sortDirection : null;
+			DateModifiedHeader.ColumnSortOption = sortOption == SortOption.DateModified ? sortDirection : null;
+			DateCreatedHeader.ColumnSortOption = sortOption == SortOption.DateCreated ? sortDirection : null;
+			FileTypeHeader.ColumnSortOption = sortOption == SortOption.FileType ? sortDirection : null;
+			ItemSizeHeader.ColumnSortOption = sortOption == SortOption.Size ? sortDirection : null;
+			SyncStatusHeader.ColumnSortOption = sortOption == SortOption.SyncStatus ? sortDirection : null;
 		}
 
 		private void FilesystemViewModel_PageTypeUpdated(object? sender, PageTypeUpdatedEventArgs e)
 		{
-			if (e.IsTypeRecycleBin)
-			{
-				ColumnsViewModel.OriginalPathColumn.Show();
-				ColumnsViewModel.DateDeletedColumn.Show();
-			}
-			else
-			{
-				ColumnsViewModel.OriginalPathColumn.Hide();
-				ColumnsViewModel.DateDeletedColumn.Hide();
-			}
+			SetColumnVisibility(ColumnsViewModel.OriginalPathColumn, e.IsTypeRecycleBin);
+			SetColumnVisibility(ColumnsViewModel.DateDeletedColumn, e.IsTypeRecycleBin);
+			SetColumnVisibility(ColumnsViewModel.StatusColumn, e.IsTypeCloudDrive);
 
-			if (e.IsTypeCloudDrive)
-				ColumnsViewModel.StatusColumn.Show();
-			else
-				ColumnsViewModel.StatusColumn.Hide();
+			var showGitColumns = e.IsTypeGitRepository && !e.IsTypeSearchResults;
+			var gitVisibilityChanged =
+				SetColumnVisibility(ColumnsViewModel.GitCommitAuthorColumn, showGitColumns) |
+				SetColumnVisibility(ColumnsViewModel.GitLastCommitDateColumn, showGitColumns) |
+				SetColumnVisibility(ColumnsViewModel.GitLastCommitMessageColumn, showGitColumns) |
+				SetColumnVisibility(ColumnsViewModel.GitLastCommitShaColumn, showGitColumns) |
+				SetColumnVisibility(ColumnsViewModel.GitStatusColumn, showGitColumns);
 
-			if (e.IsTypeGitRepository && !e.IsTypeSearchResults)
-			{
-				ColumnsViewModel.GitCommitAuthorColumn.Show();
-				ColumnsViewModel.GitLastCommitDateColumn.Show();
-				ColumnsViewModel.GitLastCommitMessageColumn.Show();
-				ColumnsViewModel.GitLastCommitShaColumn.Show();
-				ColumnsViewModel.GitStatusColumn.Show();
-			}
-			else
-			{
-				ColumnsViewModel.GitCommitAuthorColumn.Hide();
-				ColumnsViewModel.GitLastCommitDateColumn.Hide();
-				ColumnsViewModel.GitLastCommitMessageColumn.Hide();
-				ColumnsViewModel.GitLastCommitShaColumn.Hide();
-				ColumnsViewModel.GitStatusColumn.Hide();
-			}
+			SetColumnVisibility(ColumnsViewModel.PathColumn, e.IsTypeSearchResults);
 
-			if (e.IsTypeSearchResults)
-				ColumnsViewModel.PathColumn.Show();
-			else
-				ColumnsViewModel.PathColumn.Hide();
+			if (gitVisibilityChanged && ParentShellPageInstance?.ShellViewModel is { } shellViewModel)
+			{
+				var enabledGitProperties = GetEnabledGitProperties(ColumnsViewModel);
+				if (shellViewModel.EnabledGitProperties != enabledGitProperties)
+					shellViewModel.EnabledGitProperties = enabledGitProperties;
+			}
 
 			UpdateSortIndicator();
+		}
+
+		private static bool SetColumnVisibility(DetailsLayoutColumnItem column, bool visible)
+		{
+			if (column.IsHidden == !visible)
+				return false;
+
+			if (visible)
+				column.Show();
+			else
+				column.Hide();
+
+			return true;
 		}
 
 		private void FolderSettings_LayoutModeChangeRequested(object? sender, LayoutModeEventArgs e)
@@ -857,7 +893,7 @@ namespace Files.App.Views.Layouts
 
 		private void GridSplitter_ManipulationStarted(object sender, ManipulationStartedRoutedEventArgs e)
 		{
-			this.ChangeCursor(InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast));
+			this.ChangeCursor(_sizeWestEastCursor ??= InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast));
 		}
 
 		private void GridSplitter_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e)
@@ -871,7 +907,7 @@ namespace Files.App.Views.Layouts
 		[DynamicWindowsRuntimeCast(typeof(UIElement))]
 		private void GridSplitter_Loaded(object sender, RoutedEventArgs e)
 		{
-			(sender as UIElement)?.ChangeCursor(InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast));
+			(sender as UIElement)?.ChangeCursor(_sizeWestEastCursor ??= InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast));
 		}
 
 		private void ToggleMenuFlyoutItem_Click(object sender, RoutedEventArgs e)
@@ -933,26 +969,36 @@ namespace Files.App.Views.Layouts
 
 		private void FileListItems_VectorChanged(IObservableVector<object> sender, IVectorChangedEventArgs e)
 		{
-			if (_pendingParentLayout is { } navigation && sender.Count > 0)
+			if (_pendingParentLayout is { } navigation &&
+				ReferenceEquals(CurrentNavigationArguments, navigation) &&
+				e.CollectionChange is CollectionChange.ItemInserted or CollectionChange.Reset &&
+				sender.Count > 0)
 			{
 				_pendingParentLayout = null;
-				// Materialize a small parent listing in this dispatcher turn. Wait until the
-				// collection notification has returned before asking WinUI to lay it out.
-				DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.High, () =>
+				if (sender.Count <= 16)
 				{
-					if (!ReferenceEquals(CurrentNavigationArguments, navigation) || !IsLoaded ||
-						ParentShellPageInstance is not { IsCurrentInstance: true, IsCurrentPane: true, ShellViewModel.FilesAndFolders.IsGrouped: false } ||
-						FileList.Items.Count is 0 or > 16)
-						return;
-
-					if (FileList.ContainerFromIndex(0) is SelectorItem item && ReferenceEquals(item.Content, FileList.Items[0]))
-						return;
-
-					FileList.UpdateLayout();
-				});
+					// Materialize a small parent listing in this dispatcher turn. Wait until the
+					// collection notification has returned before asking WinUI to lay it out.
+					DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.High, () =>
+						TryMaterializePendingParentLayout(navigation));
+				}
 			}
 
 			AutoFitColumnsIfEnabled();
+		}
+
+		[DynamicWindowsRuntimeCast(typeof(SelectorItem))]
+		private void TryMaterializePendingParentLayout(NavigationArguments navigation)
+		{
+			if (!ReferenceEquals(CurrentNavigationArguments, navigation) || !IsLoaded ||
+				ParentShellPageInstance is not { IsCurrentInstance: true, IsCurrentPane: true, ShellViewModel.FilesAndFolders.IsGrouped: false } ||
+				FileList.Items.Count is 0 or > 16)
+				return;
+
+			if (FileList.ContainerFromIndex(0) is SelectorItem item && ReferenceEquals(item.Content, FileList.Items[0]))
+				return;
+
+			FileList.UpdateLayout();
 		}
 
 		protected override async Task CommitRenameAsync(TextBox textBox)
@@ -1132,19 +1178,27 @@ namespace Files.App.Views.Layouts
 		private void FileList_Loaded(object sender, RoutedEventArgs e)
 		{
 			ContentScroller = FileList.FindDescendant<ScrollViewer>(x => x.Name == "ScrollViewer");
+
+			if (!_isZoomViewChangeHooked)
+			{
+				RootGridZoom.ViewChangeStarted += RootGridZoom_ViewChangeStarted;
+				_isZoomViewChangeHooked = true;
+			}
+		}
+
+		private void RootGridZoom_ViewChangeStarted(object sender, SemanticZoomViewChangedEventArgs args)
+		{
 			const double OffsetCorrection = 88; // HeaderGrid (40) + ListViewHeaderItem (44 + 4 margin)
 
-			RootGridZoom.ViewChangeStarted += (_, args) =>
+			if (args.IsSourceZoomedInView || ContentScroller is not { } scroller)
+				return;
+
+			void OnZoomScrolled(object? s, ScrollViewerViewChangedEventArgs ve)
 			{
-				if (args.IsSourceZoomedInView || ContentScroller is not { } scroller)
-					return;
-				void OnZoomScrolled(object? s, ScrollViewerViewChangedEventArgs ve)
-				{
-					scroller.ViewChanged -= OnZoomScrolled; 
-					scroller.ChangeView(0, Math.Max(0, scroller.VerticalOffset - OffsetCorrection), null, true);
-				}
-				scroller.ViewChanged += OnZoomScrolled;
-			};
+				scroller.ViewChanged -= OnZoomScrolled;
+				scroller.ChangeView(0, Math.Max(0, scroller.VerticalOffset - OffsetCorrection), null, true);
+			}
+			scroller.ViewChanged += OnZoomScrolled;
 		}
 
 		private void SetDetailsColumnsAsDefault_Click(object sender, RoutedEventArgs e)

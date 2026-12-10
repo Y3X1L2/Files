@@ -200,7 +200,55 @@ namespace Files.App.ViewModels
 		public List<IniSectionDataItem>? DesktopIni { get; private set; }
 
 		private StorageFolderWithPath? currentStorageFolder;
+		private readonly object workingRootLock = new();
 		private StorageFolderWithPath? workingRoot;
+		private string? workingRootPath;
+		private string? workingRootSourcePath;
+		private bool isWorkingRootResolved = true;
+		private Task<StorageFolderWithPath?>? workingRootTask;
+
+		private const int MaxCachedDirectories = 8;
+		private const int MaxCachedItemsPerDirectory = 4000;
+		private const int MaxTotalCachedItems = 12000;
+
+		private readonly object directoryCacheLock = new();
+		private readonly Dictionary<string, LinkedListNode<DirectorySnapshot>> directorySnapshotMap = new(StringComparer.OrdinalIgnoreCase);
+		private readonly LinkedList<DirectorySnapshot> directorySnapshotLru = new();
+		private int totalCachedSnapshotItems;
+		private string? loadedDirectoryPath;
+		private volatile bool currentDirectorySnapshotDirty;
+		private bool currentDirectorySnapshotSaved;
+
+		private sealed class DirectorySnapshot
+		{
+			public required string DirectoryKey { get; init; }
+			public required string DirectoryPath { get; init; }
+			public required ListedItem[] Items { get; init; }
+			public required ListedItem CurrentFolder { get; init; }
+			public required SortOption SortOption { get; init; }
+			public required SortDirection SortDirection { get; init; }
+			public required GroupOption GroupOption { get; init; }
+			public required SortDirection GroupDirection { get; init; }
+			public required GroupByDateUnit GroupByDateUnit { get; init; }
+			public required bool ShowHiddenItems { get; init; }
+			public required bool ShowProtectedSystemFiles { get; init; }
+			public required bool ShowDotFiles { get; init; }
+			public required bool ShowFileExtensions { get; init; }
+			public required bool AreAlternateStreamsVisible { get; init; }
+			public required bool SortDirectoriesAlongsideFiles { get; init; }
+			public required bool SortFilesFirst { get; init; }
+			public required bool IsGitRepository { get; init; }
+			public required string? GitDirectory { get; init; }
+			public required bool IsValidGitDirectory { get; init; }
+			public required int FilesCount { get; init; }
+			public required int FoldersCount { get; init; }
+			public required uint IconSize { get; init; }
+			public required bool MayHaveCloudSync { get; init; }
+			public required CloudDriveSyncStatus? CloudSyncStatus { get; init; }
+			public required HashSet<string>? SpecialAttributePaths { get; init; }
+			public required List<IniSectionDataItem>? DesktopIni { get; init; }
+			public required string? SolutionFilePath { get; init; }
+		}
 
 		// Carries the enumeration's cloud sync result to the post-enum switch, avoiding a second query.
 		private CloudDriveSyncStatus? enumeratedCloudSyncStatus;
@@ -248,10 +296,11 @@ namespace Files.App.ViewModels
 		{
 			if (string.IsNullOrWhiteSpace(value))
 				return;
-			
+
 			var revision = ++workingDirectoryRevision;
 			if (value != WorkingDirectory)
 			{
+				TrySaveCurrentDirectorySnapshot(nextPath: value);
 				FilesAndFoldersFilter = null;
 				InvalidateGitStatusSnapshot();
 			}
@@ -274,15 +323,24 @@ namespace Files.App.ViewModels
 
 			WorkingDirectoryModified?.Invoke(this, new WorkingDirectoryModifiedEventArgs { Path = value, IsLibrary = isLibrary, Name = name });
 
-			if (isLibrary || !Path.IsPathRooted(value))
-				workingRoot = currentStorageFolder = null;
-			else if (!Path.IsPathRooted(WorkingDirectory) || Path.GetPathRoot(WorkingDirectory) != Path.GetPathRoot(value))
+			if (isLibrary || FtpHelpers.IsFtpPath(value) || !Path.IsPathRooted(value))
 			{
-				var root = await FilesystemTasks.WrapNullable(() => DriveHelpers.GetRootFromPathAsync(value));
-				if (isDisposed || revision != workingDirectoryRevision)
-					return;
-
-				workingRoot = root;
+				currentStorageFolder = null;
+				ResetWorkingRootState(rootPath: null, sourcePath: null, resolved: true);
+			}
+			else
+			{
+				lock (workingRootLock)
+				{
+					if (!string.Equals(workingRootPath, pathRoot, StringComparison.OrdinalIgnoreCase))
+					{
+						workingRootPath = pathRoot;
+						workingRootSourcePath = value;
+						workingRoot = null;
+						workingRootTask = null;
+						isWorkingRootResolved = false;
+					}
+				}
 			}
 
 			if (value == "Home" || value == "ReleaseNotes" || value == "Settings")
@@ -308,12 +366,68 @@ namespace Files.App.ViewModels
 			OnPropertyChanged(nameof(ShowFilterHeader));
 		}
 
+		private void ResetWorkingRootState(string? rootPath, string? sourcePath, bool resolved)
+		{
+			lock (workingRootLock)
+			{
+				workingRootPath = rootPath;
+				workingRootSourcePath = sourcePath;
+				workingRoot = null;
+				workingRootTask = null;
+				isWorkingRootResolved = resolved;
+			}
+		}
+
+		private Task<StorageFolderWithPath?> EnsureWorkingRootAsync(CancellationToken cancellationToken = default)
+		{
+			Task<StorageFolderWithPath?> resolveTask;
+			lock (workingRootLock)
+			{
+				if (isWorkingRootResolved)
+					return Task.FromResult(workingRoot);
+
+				var expectedRootPath = workingRootPath;
+				var sourcePath = workingRootSourcePath;
+				if (string.IsNullOrEmpty(expectedRootPath) || string.IsNullOrEmpty(sourcePath))
+				{
+					isWorkingRootResolved = true;
+					workingRoot = null;
+					workingRootTask = null;
+					return Task.FromResult<StorageFolderWithPath?>(null);
+				}
+
+				resolveTask = workingRootTask ??= ResolveWorkingRootCoreAsync(expectedRootPath, sourcePath);
+			}
+
+			return cancellationToken.CanBeCanceled
+				? resolveTask.WaitAsync(cancellationToken)
+				: resolveTask;
+		}
+
+		private async Task<StorageFolderWithPath?> ResolveWorkingRootCoreAsync(string expectedRootPath, string sourcePath)
+		{
+			var root = await FilesystemTasks.WrapNullable(() => DriveHelpers.GetRootFromPathAsync(sourcePath)).ConfigureAwait(false);
+			lock (workingRootLock)
+			{
+				if (!isDisposed && string.Equals(workingRootPath, expectedRootPath, StringComparison.OrdinalIgnoreCase))
+				{
+					workingRoot = root;
+					isWorkingRootResolved = true;
+					workingRootTask = null;
+					return root;
+				}
+
+				return workingRoot;
+			}
+		}
+
 		public async Task<FilesystemResult<BaseStorageFolder>> GetFolderFromPathAsync(string value, CancellationToken cancellationToken = default)
 		{
 			await getFileOrFolderSemaphore.WaitAsync(cancellationToken);
 			try
 			{
-				return await FilesystemTasks.WrapNullable(() => StorageFileExtensions.DangerousGetFolderFromPathAsync(value, workingRoot, currentStorageFolder));
+				var root = await EnsureWorkingRootAsync(cancellationToken);
+				return await FilesystemTasks.WrapNullable(() => StorageFileExtensions.DangerousGetFolderFromPathAsync(value, root, currentStorageFolder));
 			}
 			finally
 			{
@@ -326,7 +440,8 @@ namespace Files.App.ViewModels
 			await getFileOrFolderSemaphore.WaitAsync(cancellationToken);
 			try
 			{
-				return await FilesystemTasks.WrapNullable(() => StorageFileExtensions.DangerousGetFileFromPathAsync(value, workingRoot, currentStorageFolder));
+				var root = await EnsureWorkingRootAsync(cancellationToken);
+				return await FilesystemTasks.WrapNullable(() => StorageFileExtensions.DangerousGetFileFromPathAsync(value, root, currentStorageFolder));
 			}
 			finally
 			{
@@ -339,7 +454,8 @@ namespace Files.App.ViewModels
 			await getFileOrFolderSemaphore.WaitAsync(cancellationToken);
 			try
 			{
-				return await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(value, workingRoot, currentStorageFolder));
+				var root = await EnsureWorkingRootAsync(cancellationToken);
+				return await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(value, root, currentStorageFolder));
 			}
 			finally
 			{
@@ -352,7 +468,8 @@ namespace Files.App.ViewModels
 			await getFileOrFolderSemaphore.WaitAsync(cancellationToken);
 			try
 			{
-				return await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFileWithPathFromPathAsync(value, workingRoot, currentStorageFolder));
+				var root = await EnsureWorkingRootAsync(cancellationToken);
+				return await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFileWithPathFromPathAsync(value, root, currentStorageFolder));
 			}
 			finally
 			{
@@ -537,6 +654,7 @@ namespace Files.App.ViewModels
 			OnPropertyChanged(nameof(IsSortedBySyncStatus));
 			OnPropertyChanged(nameof(IsSortedByFileTag));
 
+			currentDirectorySnapshotSaved = false;
 			await OrderFilesAndFoldersAsync();
 			await ApplyFilesAndFoldersChangesAsync();
 		}
@@ -546,6 +664,7 @@ namespace Files.App.ViewModels
 			OnPropertyChanged(nameof(IsSortedAscending));
 			OnPropertyChanged(nameof(IsSortedDescending));
 
+			currentDirectorySnapshotSaved = false;
 			await OrderFilesAndFoldersAsync();
 			await ApplyFilesAndFoldersChangesAsync();
 		}
@@ -554,6 +673,7 @@ namespace Files.App.ViewModels
 		{
 			OnPropertyChanged(nameof(AreDirectoriesSortedAlongsideFiles));
 
+			currentDirectorySnapshotSaved = false;
 			await OrderFilesAndFoldersAsync();
 			await ApplyFilesAndFoldersChangesAsync();
 		}
@@ -562,6 +682,7 @@ namespace Files.App.ViewModels
 		{
 			OnPropertyChanged(nameof(AreFilesSortedFirst));
 
+			currentDirectorySnapshotSaved = false;
 			await OrderFilesAndFoldersAsync();
 			await ApplyFilesAndFoldersChangesAsync();
 		}
@@ -897,6 +1018,7 @@ namespace Files.App.ViewModels
 
 		private async void FileTagsSettingsService_OnSettingUpdated(object? sender, EventArgs e)
 		{
+			ClearDirectorySnapshotCache();
 			await dispatcherQueue.EnqueueOrInvokeAsync(() =>
 			{
 				if (WorkingDirectory != "Home" && WorkingDirectory != "ReleaseNotes" && WorkingDirectory != "Settings")
@@ -917,6 +1039,7 @@ namespace Files.App.ViewModels
 				case nameof(UserSettingsService.FoldersSettingsService.CalculateFolderSizes):
 				case nameof(UserSettingsService.FoldersSettingsService.SelectFilesOnHover):
 				case nameof(UserSettingsService.FoldersSettingsService.SizeUnitFormat):
+					ClearDirectorySnapshotCache();
 					await dispatcherQueue.EnqueueOrInvokeAsync(() =>
 					{
 						if (WorkingDirectory != "Home" && WorkingDirectory != "ReleaseNotes" && WorkingDirectory != "Settings")
@@ -948,6 +1071,11 @@ namespace Files.App.ViewModels
 		public void CancelLoadAndClearFiles()
 		{
 			Debug.WriteLine("CancelLoadAndClearFiles");
+			CancelPendingOperations(clearCollections: true);
+		}
+
+		private void CancelPendingOperations(bool clearCollections)
+		{
 			CloseWatcher();
 			CancelNetworkAvailabilityUpdate();
 			IsNetworkDiscoveryInfoBarOpen = false;
@@ -957,6 +1085,9 @@ namespace Files.App.ViewModels
 			IsLoadingItems = false;
 			CancelExtendedPropertiesLoading();
 			InvalidateGitStatusSnapshot();
+			loadedDirectoryPath = null;
+			currentDirectorySnapshotDirty = false;
+			currentDirectorySnapshotSaved = false;
 			win32SpecialAttributePaths = null;
 			isCurrentDirectoryWin32Enumerated = false;
 			currentDirectoryMayHaveCloudSync = false;
@@ -973,10 +1104,13 @@ namespace Files.App.ViewModels
 					cts.Dispose();
 				}
 			}
-			if (filesAndFolders.Count >= 100)
-				AppMemoryHelper.RequestTrim();
-			filesAndFolders.Clear();
-			FilesAndFolders.Clear();
+			if (clearCollections)
+			{
+				if (filesAndFolders.Count >= 100)
+					AppMemoryHelper.RequestTrim();
+				filesAndFolders.Clear();
+				FilesAndFolders.Clear();
+			}
 			CancelSearch();
 		}
 
@@ -1348,6 +1482,7 @@ namespace Files.App.ViewModels
 							try
 							{
 								UpdateGroupOptions();
+								currentDirectorySnapshotSaved = false;
 
 								if (FilesAndFolders.IsGrouped)
 								{
@@ -2375,7 +2510,7 @@ namespace Files.App.ViewModels
 			}
 			catch (OperationCanceledException)
 			{
-				// Ignored
+				item.ItemPropertiesInitialized = false;
 			}
 			finally
 			{
@@ -2399,6 +2534,7 @@ namespace Files.App.ViewModels
 
 		public Task UpdateItemsTags(Dictionary<string, string[]> newTags)
 		{
+			currentDirectorySnapshotSaved = false;
 			return dispatcherQueue.EnqueueOrInvokeAsync(() =>
 			{
 				int count = newTags.Count;
@@ -2792,6 +2928,21 @@ namespace Files.App.ViewModels
 			if (isDisposed)
 				return;
 
+			var isExplicitRefresh = IsExplicitRefresh(path, previousDir);
+			if (isExplicitRefresh)
+				InvalidateDirectorySnapshot(path);
+			else if (!currentDirectorySnapshotSaved)
+				TrySaveCurrentDirectorySnapshot(nextPath: path);
+
+			if (!isExplicitRefresh &&
+				!string.IsNullOrEmpty(path) &&
+				string.IsNullOrEmpty(FilesAndFoldersFilter) &&
+				TryGetCompatibleDirectorySnapshot(path, out var cachedSnapshot))
+			{
+				await LoadCachedDirectoryAsync(path, previousDir, postLoadCallback, cachedSnapshot);
+				return;
+			}
+
 			IsSearchResults = false;
 			HasNoWatcher = false;
 			IsLocationUnavailable = false;
@@ -2851,8 +3002,15 @@ namespace Files.App.ViewModels
 				}
 
 				cancellationToken.ThrowIfCancellationRequested();
+				if (isCurrentDirectoryWin32Enumerated && currentDirectoryIsNetwork == false && IsCacheableLocalDirectoryPath(path))
+				{
+					loadedDirectoryPath = path;
+					currentDirectorySnapshotDirty = false;
+					currentDirectorySnapshotSaved = false;
+				}
 				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete, PreviousDirectory = previousDir, Path = path });
 				IsLoadingItems = false;
+				TrySaveCurrentDirectorySnapshot();
 			}
 			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
 			{
@@ -2887,10 +3045,764 @@ namespace Files.App.ViewModels
 					await FinishWin32DirectoryAsync(path, cancellationToken);
 				}
 				await UpdateFolderPresentationAsync(path, updateFolderDetails, cancellationToken);
+				if (!cancellationToken.IsCancellationRequested &&
+					!currentDirectorySnapshotDirty &&
+					string.Equals(loadedDirectoryPath, path, StringComparison.OrdinalIgnoreCase))
+				{
+					TrySaveCurrentDirectorySnapshot();
+				}
 			}
 			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
 			{
 			}
+		}
+
+		private enum ReconciliationStatus
+		{
+			Succeeded,
+			RequiresNetworkAuth,
+			Unavailable,
+		}
+
+		private sealed class ReconciliationResult
+		{
+			public required ReconciliationStatus Status { get; init; }
+			public bool TimedOut { get; init; }
+			public List<ListedItem>? Items { get; init; }
+			public ConcurrentDictionary<string, byte>? SpecialAttributePaths { get; init; }
+			public WIN32_FIND_DATA DirectoryFindData { get; init; }
+			public bool HasGitResult { get; init; }
+			public string? GitDirectory { get; init; }
+			public bool IsValidGitDirectory { get; init; }
+		}
+
+		private async Task LoadCachedDirectoryAsync(string path, string? previousDir, Action? postLoadCallback, DirectorySnapshot snapshot)
+		{
+			IsSearchResults = false;
+			HasNoWatcher = false;
+			IsLocationUnavailable = false;
+			StopWatchingForLocationRestoration();
+			ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Starting });
+
+			var gitProbe = postLoadCallback is not null ? workingDirectoryGitProbe : null;
+			CancelPendingOperations(clearCollections: false);
+
+			var cancellationToken = addFilesCTS.Token;
+			var reconciliationTask = Task.Run(
+				() => EnumerateLocalDirectoryForReconciliationAsync(path, gitProbe, snapshot.IsValidGitDirectory, cancellationToken));
+
+			try
+			{
+				// Let BaseLayoutPage finish UpdateGroupOptions and UpdateCollectionViewSource before publishing
+				// so CollectionViewSource.View.VectorChanged (HasItem) and item selection see the swap.
+				await YieldToHighPriorityUiTurnAsync(cancellationToken);
+				await enumFolderSemaphore.WaitAsync(cancellationToken);
+			}
+			catch (OperationCanceledException)
+			{
+				return;
+			}
+
+			try
+			{
+				cancellationToken.ThrowIfCancellationRequested();
+
+				semaphoreCTS.Cancel();
+				semaphoreCTS = new CancellationTokenSource();
+
+				IsLoadingItems = true;
+				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.InProgress });
+
+				var restoredItems = new List<ListedItem>(snapshot.Items);
+				var needsSort =
+					snapshot.SortOption != folderSettings.DirectorySortOption ||
+					snapshot.SortDirection != folderSettings.DirectorySortDirection ||
+					snapshot.SortDirectoriesAlongsideFiles != folderSettings.SortDirectoriesAlongsideFiles ||
+					snapshot.SortFilesFirst != folderSettings.SortFilesFirst;
+				if (needsSort && restoredItems.Count > 1)
+				{
+					restoredItems.Sort(SortingHelper.GetComparison(
+						folderSettings.DirectorySortOption,
+						folderSettings.DirectorySortDirection,
+						folderSettings.SortDirectoriesAlongsideFiles,
+						folderSettings.SortFilesFirst));
+				}
+
+				var iconSizeChanged = snapshot.IconSize != GetPreloadIconSize();
+				for (int i = 0; i < restoredItems.Count; i++)
+				{
+					var item = restoredItems[i];
+					if (iconSizeChanged || (item.ItemPropertiesInitialized && item.FileImage is null))
+						item.ItemPropertiesInitialized = false;
+				}
+
+				isCurrentDirectoryWin32Enumerated = true;
+				currentDirectoryNetworkRoot = Path.GetPathRoot(path);
+				currentDirectoryIsNetwork = false;
+				currentDirectoryMayHaveCloudSync = snapshot.MayHaveCloudSync;
+				enumeratedCloudSyncStatus = snapshot.CloudSyncStatus;
+				var restoredSpecialPaths = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+				if (snapshot.SpecialAttributePaths is { Count: > 0 })
+				{
+					foreach (var specialPath in snapshot.SpecialAttributePaths)
+						restoredSpecialPaths.TryAdd(specialPath, 0);
+				}
+				win32SpecialAttributePaths = restoredSpecialPaths;
+				directoryKnownTaggedPaths = new Lazy<ConcurrentDictionary<string, ulong?>>(
+					() => LoadKnownTaggedPaths(path),
+					LazyThreadSafetyMode.ExecutionAndPublication);
+
+				currentStorageFolder = null;
+				CurrentFolder = snapshot.CurrentFolder;
+				GitDirectory = snapshot.GitDirectory;
+				IsValidGitDirectory = snapshot.IsValidGitDirectory;
+				DesktopIni = snapshot.DesktopIni;
+				SolutionFilePath = snapshot.SolutionFilePath;
+
+				filesAndFolders.Clear();
+				filesAndFolders.AddRange(restoredItems);
+				loadedDirectoryPath = path;
+				currentDirectorySnapshotDirty = false;
+				currentDirectorySnapshotSaved = true;
+
+				await bulkOperationSemaphore.WaitAsync(cancellationToken);
+				try
+				{
+					cancellationToken.ThrowIfCancellationRequested();
+					pendingSearchResults.Clear();
+
+					if (FilesAndFolders.IsGrouped)
+					{
+						FilesAndFolders.BeginBulkOperation();
+						try
+						{
+							FilesAndFolders.Clear();
+							FilesAndFolders.AddRange(restoredItems);
+							OrderGroups(cancellationToken);
+						}
+						finally
+						{
+							FilesAndFolders.EndBulkOperation();
+						}
+					}
+					else if (restoredItems.Count == 0)
+					{
+						FilesAndFolders.Clear();
+					}
+					else
+					{
+						FilesAndFolders.ApplyUngroupedSnapshot(restoredItems);
+					}
+
+					UpdateEmptyTextType();
+					UpdateNetworkAvailabilityInfoBar();
+					CheckForBackgroundImage();
+				}
+				finally
+				{
+					bulkOperationSemaphore.Release();
+				}
+
+				PageTypeUpdated?.Invoke(this, new PageTypeUpdatedEventArgs()
+				{
+					IsTypeCloudDrive = snapshot.CloudSyncStatus is { } cachedSync && IsCloudSyncedStatus(cachedSync),
+					IsTypeGitRepository = snapshot.IsValidGitDirectory,
+				});
+
+				cancellationToken.ThrowIfCancellationRequested();
+				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete, PreviousDirectory = previousDir, Path = path });
+				IsLoadingItems = false;
+			}
+			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+			{
+				return;
+			}
+			finally
+			{
+				try
+				{
+					if (!cancellationToken.IsCancellationRequested)
+					{
+						IsLoadingItems = false;
+						DirectoryInfoUpdated?.Invoke(this, EventArgs.Empty);
+					}
+				}
+				finally
+				{
+					enumFolderSemaphore.Release();
+				}
+			}
+
+			if (cancellationToken.IsCancellationRequested)
+				return;
+
+			postLoadCallback?.Invoke();
+
+			try
+			{
+				await ReconcileCachedDirectoryAsync(path, snapshot, reconciliationTask, cancellationToken);
+			}
+			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+			{
+			}
+		}
+
+		private async Task<ReconciliationResult?> EnumerateLocalDirectoryForReconciliationAsync(
+			string path,
+			Task<(string? Directory, bool HasHead)>? gitProbe,
+			bool fallbackIsGitRepo,
+			CancellationToken cancellationToken)
+		{
+			try
+			{
+				cancellationToken.ThrowIfCancellationRequested();
+
+				var findTask = Task.Run(() =>
+				{
+					var isMappedDrive = false;
+					try
+					{
+						isMappedDrive = new DriveInfo(path).DriveType == System.IO.DriveType.Network;
+					}
+					catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
+					{
+					}
+
+					if (isMappedDrive)
+						return (RequiresNetworkAuth: true, Handle: (Win32PInvoke.SafeFindHandle?)null, Data: default(WIN32_FIND_DATA));
+
+					var handle = FindFirstFileExFromAppSafe(
+						path + "\\*.*",
+						FINDEX_INFO_LEVELS.FindExInfoBasic,
+						out WIN32_FIND_DATA data,
+						FINDEX_SEARCH_OPS.FindExSearchNameMatch,
+						IntPtr.Zero,
+						FIND_FIRST_EX_LARGE_FETCH);
+					return (RequiresNetworkAuth: false, Handle: (Win32PInvoke.SafeFindHandle?)handle, Data: data);
+				});
+
+				(bool RequiresNetworkAuth, Win32PInvoke.SafeFindHandle? Handle, WIN32_FIND_DATA Data) opened;
+				try
+				{
+					opened = await findTask.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+				}
+				catch (TimeoutException)
+				{
+					_ = DisposeLateReconciliationHandleAsync(findTask);
+					return new ReconciliationResult { Status = ReconciliationStatus.Unavailable, TimedOut = true };
+				}
+				catch (OperationCanceledException)
+				{
+					_ = DisposeLateReconciliationHandleAsync(findTask);
+					return null;
+				}
+
+				if (opened.RequiresNetworkAuth)
+				{
+					opened.Handle?.Dispose();
+					return new ReconciliationResult { Status = ReconciliationStatus.RequiresNetworkAuth };
+				}
+
+				if (opened.Handle is not { IsInvalid: false } handle)
+				{
+					opened.Handle?.Dispose();
+					return new ReconciliationResult { Status = ReconciliationStatus.Unavailable };
+				}
+
+				using (handle)
+				{
+					var hasGitResult = false;
+					string? gitDirectory = null;
+					var isGitRepo = fallbackIsGitRepo;
+					if (gitProbe is not null)
+					{
+						var git = await gitProbe.WaitAsync(cancellationToken).ConfigureAwait(false);
+						hasGitResult = true;
+						gitDirectory = git.Directory;
+						isGitRepo = git.HasHead;
+					}
+
+					cancellationToken.ThrowIfCancellationRequested();
+
+					var freshItems = new List<ListedItem>();
+					var specialPaths = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+					var tail = await Win32StorageEnumerator.ListEntries(
+						path,
+						handle,
+						opened.Data,
+						cancellationToken,
+						-1,
+						isGitRepository: isGitRepo,
+						intermediateAction: batch =>
+						{
+							freshItems.AddRange(batch);
+							return Task.CompletedTask;
+						},
+						onSpecialAttributePath: specialPath => specialPaths.TryAdd(specialPath, 0)).ConfigureAwait(false);
+					freshItems.AddRange(tail);
+
+					cancellationToken.ThrowIfCancellationRequested();
+
+					return new ReconciliationResult
+					{
+						Status = ReconciliationStatus.Succeeded,
+						Items = freshItems,
+						SpecialAttributePaths = specialPaths,
+						DirectoryFindData = opened.Data,
+						HasGitResult = hasGitResult,
+						GitDirectory = gitDirectory,
+						IsValidGitDirectory = isGitRepo,
+					};
+				}
+			}
+			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+			{
+				return null;
+			}
+			catch (Exception ex)
+			{
+				App.Logger.LogWarning(ex, ex.Message);
+				return null;
+			}
+
+			static async Task DisposeLateReconciliationHandleAsync(
+				Task<(bool RequiresNetworkAuth, Win32PInvoke.SafeFindHandle? Handle, WIN32_FIND_DATA Data)> pending)
+			{
+				try
+				{
+					(await pending.ConfigureAwait(false)).Handle?.Dispose();
+				}
+				catch (Exception ex)
+				{
+					App.Logger.LogWarning(ex, ex.Message);
+				}
+			}
+		}
+
+		private async Task ReconcileCachedDirectoryAsync(
+			string path,
+			DirectorySnapshot snapshot,
+			Task<ReconciliationResult?> reconciliationTask,
+			CancellationToken cancellationToken)
+		{
+			var reconciled = await reconciliationTask;
+			if (cancellationToken.IsCancellationRequested || isDisposed || !string.Equals(WorkingDirectory, path, StringComparison.OrdinalIgnoreCase))
+				return;
+
+			if (reconciled is null)
+			{
+				await FinishWin32DirectoryAsync(path, cancellationToken);
+				return;
+			}
+
+			if (reconciled.Status == ReconciliationStatus.RequiresNetworkAuth)
+			{
+				InvalidateDirectorySnapshot(path);
+				RefreshItems(null);
+				return;
+			}
+
+			if (reconciled.Status == ReconciliationStatus.Unavailable)
+			{
+				InvalidateDirectorySnapshot(path);
+				loadedDirectoryPath = null;
+				filesAndFolders.Clear();
+				if (reconciled.TimedOut)
+					ShowLocationUnavailable(LocationUnavailableKind.DriveUnplugged);
+				else
+					ShowLocationInaccessibleOrMissing(path);
+				var unavailableRoot = Path.GetPathRoot(path);
+				if (!string.IsNullOrEmpty(unavailableRoot) && string.Equals(unavailableRoot, path, StringComparison.OrdinalIgnoreCase))
+					_ = PromptToUnlockBitlockerIfLockedAsync(path, unavailableRoot);
+				DirectoryInfoUpdated?.Invoke(this, EventArgs.Empty);
+				return;
+			}
+
+			if (reconciled.HasGitResult &&
+				(!string.Equals(GitDirectory, reconciled.GitDirectory, StringComparison.OrdinalIgnoreCase) ||
+				IsValidGitDirectory != reconciled.IsValidGitDirectory))
+			{
+				GitDirectory = reconciled.GitDirectory;
+				IsValidGitDirectory = reconciled.IsValidGitDirectory;
+				DirectoryInfoUpdated?.Invoke(this, EventArgs.Empty);
+			}
+
+			var hasChanges = false;
+			await enumFolderSemaphore.WaitAsync(cancellationToken);
+			try
+			{
+				cancellationToken.ThrowIfCancellationRequested();
+				if (!string.Equals(WorkingDirectory, path, StringComparison.OrdinalIgnoreCase))
+					return;
+
+				if (reconciled.SpecialAttributePaths is not null)
+					win32SpecialAttributePaths = reconciled.SpecialAttributePaths;
+				currentDirectoryMayHaveCloudSync |= IsPathUnderCloudDrive(path) || HasCloudOrReparseAttributes(path);
+
+				var freshItems = reconciled.Items ?? [];
+				var currentItems = filesAndFolders.ToList();
+				if (!AreDirectoryItemListsEquivalent(currentItems, freshItems, out var currentByPath))
+				{
+					var merged = new List<ListedItem>(freshItems.Count);
+					for (int i = 0; i < freshItems.Count; i++)
+					{
+						var fresh = freshItems[i];
+						if (currentByPath is not null &&
+							!string.IsNullOrEmpty(fresh.ItemPath) &&
+							currentByPath.TryGetValue(fresh.ItemPath, out var existing) &&
+							IsDirectoryItemUnchanged(existing, fresh))
+						{
+							merged.Add(existing);
+						}
+						else
+						{
+							merged.Add(fresh);
+						}
+					}
+
+					if (merged.Count > 1)
+					{
+						merged.Sort(SortingHelper.GetComparison(
+							folderSettings.DirectorySortOption,
+							folderSettings.DirectorySortDirection,
+							folderSettings.SortDirectoriesAlongsideFiles,
+							folderSettings.SortFilesFirst));
+					}
+
+					filesAndFolders.Clear();
+					filesAndFolders.AddRange(merged);
+					currentDirectorySnapshotSaved = false;
+					hasChanges = true;
+				}
+			}
+			finally
+			{
+				enumFolderSemaphore.Release();
+			}
+
+			if (hasChanges)
+			{
+				await ApplyFilesAndFoldersChangesAsync(cancellationToken);
+				if (!cancellationToken.IsCancellationRequested && !currentDirectorySnapshotDirty)
+					TrySaveCurrentDirectorySnapshot();
+			}
+
+			var currentFolder = CurrentFolder ?? CreateWin32CurrentFolder(path, reconciled.DirectoryFindData, snapshot.CurrentFolder.ItemNameRaw);
+			CurrentFolder = currentFolder;
+			await UpdateWin32FolderMetadataAsync(path, currentFolder, cancellationToken);
+			await FinishWin32DirectoryAsync(path, cancellationToken);
+			await UpdateFolderPresentationAsync(path, updateFolderDetails: true, cancellationToken);
+
+			if (!cancellationToken.IsCancellationRequested &&
+				!currentDirectorySnapshotDirty &&
+				string.Equals(loadedDirectoryPath, path, StringComparison.OrdinalIgnoreCase))
+			{
+				TrySaveCurrentDirectorySnapshot();
+			}
+		}
+
+		private async Task YieldToHighPriorityUiTurnAsync(CancellationToken cancellationToken)
+		{
+			var tcs = new TaskCompletionSource();
+			using var registration = cancellationToken.Register(
+				static state => ((TaskCompletionSource)state!).TrySetCanceled(),
+				tcs);
+
+			if (!dispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.High, () => tcs.TrySetResult()))
+				tcs.TrySetCanceled(cancellationToken);
+
+			await tcs.Task;
+		}
+
+		private static bool IsCacheableLocalDirectoryPath([NotNullWhen(true)] string? path)
+		{
+			if (string.IsNullOrEmpty(path) || path.Length < 3)
+				return false;
+
+			if (!char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] != '\\')
+				return false;
+
+			if (!Path.IsPathFullyQualified(path))
+				return false;
+
+			if (LibraryManager.IsLibraryPath(path) ||
+				ZipStorageFolder.IsZipPath(path) ||
+				FtpHelpers.IsFtpPath(path) ||
+				path.StartsWith(Constants.UserEnvironmentPaths.RecycleBinPath, StringComparison.OrdinalIgnoreCase))
+			{
+				return false;
+			}
+
+			if (CloudDrivesManager.Drives.FirstOrDefault(x => x.Text == "Box")?.Path?.TrimEnd('\\') is string boxFolder &&
+				IsPathEqualOrChildOf(path, boxFolder))
+			{
+				return false;
+			}
+
+			return true;
+		}
+
+		private static string NormalizeLocalCacheKey(string path)
+		{
+			var normalized = path.Replace('/', '\\').TrimEnd('\\');
+			return normalized.Length == 2 && normalized[1] == ':'
+				? normalized + "\\"
+				: normalized;
+		}
+
+		private static bool IsExplicitRefresh(string? path, string? previousDir)
+		{
+			if (string.IsNullOrEmpty(previousDir))
+				return true;
+
+			if (IsCacheableLocalDirectoryPath(path) && IsCacheableLocalDirectoryPath(previousDir))
+				return string.Equals(NormalizeLocalCacheKey(previousDir), NormalizeLocalCacheKey(path), StringComparison.OrdinalIgnoreCase);
+
+			return string.Equals(previousDir, path, StringComparison.OrdinalIgnoreCase);
+		}
+
+		private void TrySaveCurrentDirectorySnapshot(string? nextPath = null)
+		{
+			if (isDisposed || IsLoadingItems || IsSearchResults || IsLocationUnavailable || currentDirectorySnapshotDirty)
+				return;
+
+			if (!isCurrentDirectoryWin32Enumerated || currentDirectoryIsNetwork != false)
+				return;
+
+			if (!string.IsNullOrEmpty(FilesAndFoldersFilter))
+				return;
+
+			var dirPath = loadedDirectoryPath;
+			if (!IsCacheableLocalDirectoryPath(dirPath) || CurrentFolder is not { } folder)
+				return;
+
+			var key = NormalizeLocalCacheKey(dirPath);
+			if (IsCacheableLocalDirectoryPath(nextPath) &&
+				string.Equals(key, NormalizeLocalCacheKey(nextPath), StringComparison.OrdinalIgnoreCase))
+			{
+				return;
+			}
+
+			var items = filesAndFolders.ToList();
+			if (items.Count > MaxCachedItemsPerDirectory)
+			{
+				InvalidateDirectorySnapshot(dirPath);
+				return;
+			}
+
+			var filesCount = 0;
+			var foldersCount = 0;
+			for (int i = 0; i < items.Count; i++)
+			{
+				var item = items[i];
+				if (item.PrimaryItemAttribute == StorageItemTypes.Folder && !item.IsArchive)
+					foldersCount++;
+				else
+					filesCount++;
+			}
+
+			HashSet<string>? specialPathsCopy = null;
+			if (win32SpecialAttributePaths is { IsEmpty: false } specialPaths)
+				specialPathsCopy = new HashSet<string>(specialPaths.Keys, StringComparer.OrdinalIgnoreCase);
+
+			var foldersSettings = UserSettingsService.FoldersSettingsService;
+			var snapshot = new DirectorySnapshot
+			{
+				DirectoryKey = key,
+				DirectoryPath = dirPath,
+				Items = items.Count == 0 ? [] : [.. items],
+				CurrentFolder = folder,
+				SortOption = folderSettings.DirectorySortOption,
+				SortDirection = folderSettings.DirectorySortDirection,
+				GroupOption = folderSettings.DirectoryGroupOption,
+				GroupDirection = folderSettings.DirectoryGroupDirection,
+				GroupByDateUnit = folderSettings.DirectoryGroupByDateUnit,
+				ShowHiddenItems = foldersSettings.ShowHiddenItems,
+				ShowProtectedSystemFiles = foldersSettings.ShowProtectedSystemFiles,
+				ShowDotFiles = foldersSettings.ShowDotFiles,
+				ShowFileExtensions = foldersSettings.ShowFileExtensions,
+				AreAlternateStreamsVisible = foldersSettings.AreAlternateStreamsVisible,
+				SortDirectoriesAlongsideFiles = folderSettings.SortDirectoriesAlongsideFiles,
+				SortFilesFirst = folderSettings.SortFilesFirst,
+				IsGitRepository = IsValidGitDirectory,
+				GitDirectory = GitDirectory,
+				IsValidGitDirectory = IsValidGitDirectory,
+				FilesCount = filesCount,
+				FoldersCount = foldersCount,
+				IconSize = GetPreloadIconSize(),
+				MayHaveCloudSync = currentDirectoryMayHaveCloudSync,
+				CloudSyncStatus = enumeratedCloudSyncStatus,
+				SpecialAttributePaths = specialPathsCopy,
+				DesktopIni = DesktopIni,
+				SolutionFilePath = SolutionFilePath,
+			};
+
+			PutDirectorySnapshot(snapshot);
+			currentDirectorySnapshotSaved = true;
+		}
+
+		private void PutDirectorySnapshot(DirectorySnapshot snapshot)
+		{
+			lock (directoryCacheLock)
+			{
+				if (directorySnapshotMap.TryGetValue(snapshot.DirectoryKey, out var existingNode))
+				{
+					totalCachedSnapshotItems -= existingNode.Value.Items.Length;
+					directorySnapshotLru.Remove(existingNode);
+					directorySnapshotMap.Remove(snapshot.DirectoryKey);
+				}
+
+				if (snapshot.Items.Length > MaxCachedItemsPerDirectory)
+					return;
+
+				var newNode = directorySnapshotLru.AddFirst(snapshot);
+				directorySnapshotMap[snapshot.DirectoryKey] = newNode;
+				totalCachedSnapshotItems += snapshot.Items.Length;
+
+				while (directorySnapshotLru.Count > MaxCachedDirectories ||
+					(totalCachedSnapshotItems > MaxTotalCachedItems && directorySnapshotLru.Count > 1))
+				{
+					var oldest = directorySnapshotLru.Last!;
+					directorySnapshotLru.RemoveLast();
+					directorySnapshotMap.Remove(oldest.Value.DirectoryKey);
+					totalCachedSnapshotItems -= oldest.Value.Items.Length;
+				}
+			}
+		}
+
+		private bool TryGetCompatibleDirectorySnapshot(string path, [NotNullWhen(true)] out DirectorySnapshot? snapshot)
+		{
+			snapshot = null;
+			if (!IsCacheableLocalDirectoryPath(path))
+				return false;
+
+			var key = NormalizeLocalCacheKey(path);
+			var foldersSettings = UserSettingsService.FoldersSettingsService;
+
+			lock (directoryCacheLock)
+			{
+				if (!directorySnapshotMap.TryGetValue(key, out var node))
+					return false;
+
+				var candidate = node.Value;
+				var isCompatible =
+					candidate.ShowHiddenItems == foldersSettings.ShowHiddenItems &&
+					candidate.ShowProtectedSystemFiles == foldersSettings.ShowProtectedSystemFiles &&
+					candidate.ShowDotFiles == foldersSettings.ShowDotFiles &&
+					candidate.ShowFileExtensions == foldersSettings.ShowFileExtensions &&
+					candidate.AreAlternateStreamsVisible == foldersSettings.AreAlternateStreamsVisible &&
+					(folderSettings.DirectoryGroupOption == GroupOption.None ||
+						(candidate.GroupOption == folderSettings.DirectoryGroupOption &&
+						candidate.GroupDirection == folderSettings.DirectoryGroupDirection &&
+						candidate.GroupByDateUnit == folderSettings.DirectoryGroupByDateUnit));
+
+				if (!isCompatible)
+				{
+					totalCachedSnapshotItems -= candidate.Items.Length;
+					directorySnapshotLru.Remove(node);
+					directorySnapshotMap.Remove(key);
+					return false;
+				}
+
+				directorySnapshotLru.Remove(node);
+				directorySnapshotLru.AddFirst(node);
+				snapshot = candidate;
+				return true;
+			}
+		}
+
+		private void InvalidateDirectorySnapshot(string? path)
+		{
+			if (!IsCacheableLocalDirectoryPath(path))
+				return;
+
+			var key = NormalizeLocalCacheKey(path);
+			lock (directoryCacheLock)
+			{
+				if (directorySnapshotMap.TryGetValue(key, out var node))
+				{
+					totalCachedSnapshotItems -= node.Value.Items.Length;
+					directorySnapshotLru.Remove(node);
+					directorySnapshotMap.Remove(key);
+				}
+			}
+		}
+
+		private void MarkCurrentDirectorySnapshotDirty(string? path)
+		{
+			currentDirectorySnapshotDirty = true;
+			InvalidateDirectorySnapshot(path);
+		}
+
+		private void ClearDirectorySnapshotCache()
+		{
+			lock (directoryCacheLock)
+			{
+				directorySnapshotMap.Clear();
+				directorySnapshotLru.Clear();
+				totalCachedSnapshotItems = 0;
+			}
+		}
+
+		private static bool AreDirectoryItemListsEquivalent(
+			IReadOnlyList<ListedItem> currentItems,
+			IReadOnlyList<ListedItem> freshItems,
+			out Dictionary<string, ListedItem>? currentByPath)
+		{
+			if (currentItems.Count == 0 && freshItems.Count == 0)
+			{
+				currentByPath = null;
+				return true;
+			}
+
+			var map = new Dictionary<string, ListedItem>(currentItems.Count, StringComparer.OrdinalIgnoreCase);
+			var hasDuplicateCurrentPaths = false;
+			for (int i = 0; i < currentItems.Count; i++)
+			{
+				var item = currentItems[i];
+				if (string.IsNullOrEmpty(item.ItemPath) || !map.TryAdd(item.ItemPath, item))
+					hasDuplicateCurrentPaths = true;
+			}
+
+			currentByPath = map;
+			if (hasDuplicateCurrentPaths || currentItems.Count != freshItems.Count)
+				return false;
+
+			var seen = new HashSet<string>(freshItems.Count, StringComparer.OrdinalIgnoreCase);
+			for (int i = 0; i < freshItems.Count; i++)
+			{
+				var fresh = freshItems[i];
+				if (string.IsNullOrEmpty(fresh.ItemPath) ||
+					!seen.Add(fresh.ItemPath) ||
+					!map.TryGetValue(fresh.ItemPath, out var existing) ||
+					!IsDirectoryItemUnchanged(existing, fresh))
+				{
+					return false;
+				}
+			}
+
+			return seen.Count == map.Count;
+		}
+
+		private static bool IsDirectoryItemUnchanged(ListedItem existing, ListedItem fresh)
+		{
+			if (existing.GetType() != fresh.GetType() ||
+				existing.PrimaryItemAttribute != fresh.PrimaryItemAttribute ||
+				existing.IsHiddenItem != fresh.IsHiddenItem ||
+				existing.IsArchive != fresh.IsArchive ||
+				existing.IsShortcut != fresh.IsShortcut ||
+				existing.ItemDateModifiedReal != fresh.ItemDateModifiedReal ||
+				!string.Equals(existing.ItemNameRaw, fresh.ItemNameRaw, StringComparison.Ordinal))
+			{
+				return false;
+			}
+
+			// Non-archive folders have FileSizeBytes updated asynchronously by ISizeProvider rather than FindFirstFileEx
+			var isNonArchiveFolder = existing.PrimaryItemAttribute == StorageItemTypes.Folder && !existing.IsArchive;
+			if (!isNonArchiveFolder && existing.FileSizeBytes != fresh.FileSizeBytes)
+				return false;
+
+			return true;
 		}
 
 		private async Task ApplyGitProbeAsync(Task<(string? Directory, bool HasHead)> gitProbe, CancellationToken cancellationToken)
@@ -3122,46 +4034,50 @@ namespace Files.App.ViewModels
 				// Enumerate with the handle opened above; rootFolder only used for Bitlocker
 				currentStorageFolder = null;
 			}
-			else if (workingRoot is not null)
-			{
-				var res = await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path, workingRoot, currentStorageFolder));
-				if (!res)
-					return DirectoryEnumeration.Failed;
-
-				var storageFolder = res.Result
-					?? throw new InvalidOperationException("A successful folder lookup did not return a storage folder.");
-
-				currentStorageFolder = storageFolder;
-				rootFolder = storageFolder.Item;
-				enumFromStorageFolder = true;
-			}
 			else
 			{
-				var res = await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path, workingRoot, currentStorageFolder));
-				if (res)
+				var resolvedWorkingRoot = await EnsureWorkingRootAsync(cancellationToken);
+				if (resolvedWorkingRoot is not null)
 				{
+					var res = await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path, resolvedWorkingRoot, currentStorageFolder));
+					if (!res)
+						return DirectoryEnumeration.Failed;
+
 					var storageFolder = res.Result
 						?? throw new InvalidOperationException("A successful folder lookup did not return a storage folder.");
+
 					currentStorageFolder = storageFolder;
 					rootFolder = storageFolder.Item;
-				}
-				else if (res == FileSystemStatusCode.Unauthorized)
-				{
-					ShowLocationInaccessibleOrMissing(path);
-
-					return DirectoryEnumeration.Failed;
-				}
-				else if (res == FileSystemStatusCode.NotFound)
-				{
-					ShowLocationInaccessibleOrMissing(path);
-
-					return DirectoryEnumeration.Failed;
+					enumFromStorageFolder = true;
 				}
 				else
 				{
-					ShowLocationUnavailable(LocationUnavailableKind.DriveUnplugged, res.ErrorCode.ToString());
+					var res = await FilesystemTasks.Wrap(() => StorageFileExtensions.DangerousGetFolderWithPathFromPathAsync(path, null, currentStorageFolder));
+					if (res)
+					{
+						var storageFolder = res.Result
+							?? throw new InvalidOperationException("A successful folder lookup did not return a storage folder.");
+						currentStorageFolder = storageFolder;
+						rootFolder = storageFolder.Item;
+					}
+					else if (res == FileSystemStatusCode.Unauthorized)
+					{
+						ShowLocationInaccessibleOrMissing(path);
 
-					return DirectoryEnumeration.Failed;
+						return DirectoryEnumeration.Failed;
+					}
+					else if (res == FileSystemStatusCode.NotFound)
+					{
+						ShowLocationInaccessibleOrMissing(path);
+
+						return DirectoryEnumeration.Failed;
+					}
+					else
+					{
+						ShowLocationUnavailable(LocationUnavailableKind.DriveUnplugged, res.ErrorCode.ToString());
+
+						return DirectoryEnumeration.Failed;
+					}
 				}
 			}
 
@@ -3655,6 +4571,7 @@ namespace Files.App.ViewModels
 		private async void DirectoryWatcher_Changed(object sender, FileSystemEventArgs e)
 		{
 			Debug.WriteLine($"Directory watcher event: {e.ChangeType}, {e.FullPath}");
+			MarkCurrentDirectorySnapshotDirty(WorkingDirectory);
 
 			await dispatcherQueue.EnqueueOrInvokeAsync(() =>
 			{
@@ -3770,6 +4687,7 @@ namespace Files.App.ViewModels
 							}
 							while (notifyInfo.NextEntryOffset != 0 && x.Status != AsyncStatus.Canceled);
 
+							MarkCurrentDirectorySnapshotDirty(path);
 							operationEvent.Set();
 
 							//ResetEvent(overlapped.hEvent);
@@ -3915,6 +4833,7 @@ namespace Files.App.ViewModels
 						if (changes != 0 && sampler.CheckNow())
 						{
 							InvalidateGitStatusSnapshot();
+							MarkCurrentDirectorySnapshotDirty(WorkingDirectory);
 							await dispatcherQueue.EnqueueOrInvokeAsync(() => GitDirectoryUpdated?.Invoke(null, null!));
 							changes = 0;
 						}
@@ -4358,6 +5277,9 @@ namespace Files.App.ViewModels
 			CancelSearch();
 			var currentSearchCTS = searchCTS = new CancellationTokenSource();
 			var token = currentSearchCTS.Token;
+			loadedDirectoryPath = null;
+			currentDirectorySnapshotDirty = false;
+			currentDirectorySnapshotSaved = false;
 			filesAndFolders.Clear();
 			isCurrentDirectoryWin32Enumerated = false;
 			InvalidateGitStatusSnapshot();
@@ -4474,6 +5396,8 @@ namespace Files.App.ViewModels
 				return;
 
 			isDisposed = true;
+			ClearDirectorySnapshotCache();
+			ResetWorkingRootState(rootPath: null, sourcePath: null, resolved: true);
 			CancelLoadAndClearFiles();
 			StopWatchingForLocationRestoration();
 			filterDebounceCS?.Cancel();

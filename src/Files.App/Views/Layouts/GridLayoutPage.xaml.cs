@@ -47,7 +47,8 @@ namespace Files.App.Views.Layouts
 		/// size changes, even if the layout size changes (since some layout sizes share the same icon size).
 		/// </summary>
 		private uint currentIconSize;
-		private (FolderLayoutModes? Layout, ListViewSizeKind List, CardsViewSizeKind Cards, GridViewSizeKind Grid)? itemContainerLayout;
+		private FolderLayoutModes? _appliedTemplateLayoutMode;
+		private (FolderLayoutModes? Layout, int Size)? itemContainerLayout;
 
 		private volatile bool shouldSetVerticalScrollMode;
 
@@ -260,7 +261,8 @@ namespace Files.App.Views.Layouts
 			if (IsRenamingItem && renameTextBox is not null)
 				EndRename(renameTextBox);
 			ResetRenameDoubleClick();
-			ResetCheckboxVisualStates();
+			if (FolderDisplaySettings.ShowCheckboxesWhenSelectingItems)
+				ResetCheckboxVisualStates();
 
 			if (FolderSettings is { } folderSettings)
 			{
@@ -382,7 +384,11 @@ namespace Files.App.Views.Layouts
 			var folderSettings = FolderSettings
 				?? throw new InvalidOperationException("The grid layout does not have folder settings.");
 
-			var newFileListStyle = folderSettings.LayoutMode switch
+			var layoutMode = folderSettings.LayoutMode;
+			if (_appliedTemplateLayoutMode == layoutMode)
+				return;
+
+			var newFileListStyle = layoutMode switch
 			{
 				FolderLayoutModes.ListView => (Style)Resources["VerticalLayoutGridView"],
 				FolderLayoutModes.CardsView => (Style)Resources["HorizontalLayoutGridView"],
@@ -398,7 +404,7 @@ namespace Files.App.Views.Layouts
 				shouldSetVerticalScrollMode = true;
 			}
 
-			var newTemplate = folderSettings.LayoutMode switch
+			var newTemplate = layoutMode switch
 			{
 				FolderLayoutModes.ListView => ListViewBrowserTemplate,
 				FolderLayoutModes.CardsView => CardsBrowserTemplate,
@@ -407,15 +413,24 @@ namespace Files.App.Views.Layouts
 
 			if (FileList.ItemTemplate != newTemplate)
 				FileList.ItemTemplate = newTemplate;
+
+			_appliedTemplateLayoutMode = layoutMode;
 		}
 
 		private void SetItemContainerStyle()
 		{
-			var layout = (FolderSettings?.LayoutMode, LayoutSettingsService.ListViewSize, LayoutSettingsService.CardsViewSize, LayoutSettingsService.GridViewSize);
+			var layoutMode = FolderSettings?.LayoutMode;
+			var activeSize = layoutMode switch
+			{
+				FolderLayoutModes.ListView => (int)LayoutSettingsService.ListViewSize,
+				FolderLayoutModes.CardsView => (int)LayoutSettingsService.CardsViewSize,
+				_ => (int)LayoutSettingsService.GridViewSize
+			};
+			var layout = (layoutMode, activeSize);
 			if (itemContainerLayout == layout)
 				return;
 
-			if (FolderSettings?.LayoutMode == FolderLayoutModes.CardsView || FolderSettings?.LayoutMode == FolderLayoutModes.GridView)
+			if (layoutMode == FolderLayoutModes.CardsView || layoutMode == FolderLayoutModes.GridView)
 			{
 				// Toggle style to force item size to update
 				FileList.ItemContainerStyle = LocalListItemContainerStyle;
@@ -423,9 +438,9 @@ namespace Files.App.Views.Layouts
 				// Set correct style
 				FileList.ItemContainerStyle = LocalRegularItemContainerStyle;
 			}
-			else if (FolderSettings?.LayoutMode == FolderLayoutModes.ListView)
+			else if (layoutMode == FolderLayoutModes.ListView)
 			{
-				if (UserSettingsService.LayoutSettingsService.ListViewSize == ListViewSizeKind.Compact)
+				if (LayoutSettingsService.ListViewSize == ListViewSizeKind.Compact)
 				{
 					// Toggle style to force item size to update
 					FileList.ItemContainerStyle = LocalRegularItemContainerStyle;
@@ -944,12 +959,12 @@ namespace Files.App.Views.Layouts
 		{
 			// This is the best way I could find to set the context flyout, as doing it in the styles isn't possible
 			// because you can't use bindings in the setters
-			DependencyObject item = VisualTreeHelper.GetParent(sender as Grid);
+			DependencyObject? item = VisualTreeHelper.GetParent(sender as Grid);
 
-			while (item is not GridViewItem)
+			while (item is not null and not GridViewItem)
 				item = VisualTreeHelper.GetParent(item);
 
-			if (item is GridViewItem itemContainer)
+			if (item is GridViewItem itemContainer && !ReferenceEquals(itemContainer.ContextFlyout, ItemContextMenuFlyout))
 				itemContainer.ContextFlyout = ItemContextMenuFlyout;
 
 			// Set VerticalScrollMode after an item has been loaded (#14785)

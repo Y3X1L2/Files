@@ -84,13 +84,23 @@ namespace Files.App.Views.Shells
 				? columnsLayoutPage.ActiveColumnShellPage?.SlimContentPage
 				: SlimContentPage;
 
-			StatusBar.StatusBarViewModel = contentPage?.StatusBarViewModel;
-			StatusBar.SelectedItemsPropertiesViewModel = contentPage?.SelectedItemsPropertiesViewModel;
+			var statusBarViewModel = contentPage?.StatusBarViewModel;
+			var selectedItemsPropertiesViewModel = contentPage?.SelectedItemsPropertiesViewModel;
+			var contentPageChanged =
+				!ReferenceEquals(StatusBar.StatusBarViewModel, statusBarViewModel) ||
+				!ReferenceEquals(StatusBar.SelectedItemsPropertiesViewModel, selectedItemsPropertiesViewModel);
+
+			if (contentPageChanged)
+			{
+				StatusBar.StatusBarViewModel = statusBarViewModel;
+				StatusBar.SelectedItemsPropertiesViewModel = selectedItemsPropertiesViewModel;
+			}
 
 			// The view model's own triggers can all fire before this page's content is
 			// assigned (e.g. restoring a session inside an archive), so re-evaluate the
 			// ZIP encoding selector once the content page is wired up
-			_ = contentPage?.StatusBarViewModel.UpdateZipEncodingStateAsync();
+			if (contentPageChanged || InstanceViewModel.IsPageTypeZipFolder)
+				_ = statusBarViewModel?.UpdateZipEncodingStateAsync();
 		}
 
 		protected override void OnNavigatedTo(NavigationEventArgs eventArgs)
@@ -161,14 +171,28 @@ namespace Files.App.Views.Shells
 		{
 			var parameters = (NavigationArguments)e.Parameter;
 			_frameNavigationArguments = parameters;
+			if (e.SourcePageType == typeof(HomePage) ||
+				e.SourcePageType == typeof(ReleaseNotesPage) ||
+				e.SourcePageType == typeof(SettingsPage))
+			{
+				ResetLoadingIndicator();
+			}
+
 			ContentPage = await GetContentOrNullAsync();
 			if (ReferenceEquals(_frameNavigationArguments, parameters))
+			{
+				if (ContentPage is null)
+					ResetLoadingIndicator();
+
 				UpdateNavigationState(parameters);
+			}
 		}
 
-		private void UpdateNavigationState(NavigationArguments parameters)
+		private void UpdateNavigationState(NavigationArguments parameters, bool isInPlace = false)
 		{
-			ToolbarViewModel.UpdateAdditionalActions();
+			if (!isInPlace)
+				ToolbarViewModel.UpdateAdditionalActions();
+
 			if (ItemDisplayFrame.CurrentSourcePageType == typeof(DetailsLayoutPage) ||
 				ItemDisplayFrame.CurrentSourcePageType == typeof(GridLayoutPage))
 			{
@@ -177,11 +201,18 @@ namespace Files.App.Views.Shells
 			}
 
 			var isTagSearch = parameters.NavPathParam is not null && parameters.NavPathParam.StartsWith("tag:");
-			TabBarItemParameter = new()
+			var navigationParameter = parameters.IsSearchResultPage && !isTagSearch ? parameters.SearchPathParam : parameters.NavPathParam;
+			if (!isInPlace ||
+				TabBarItemParameter is null ||
+				TabBarItemParameter.InitialPageType != typeof(ModernShellPage) ||
+				!Equals(TabBarItemParameter.NavigationParameter, navigationParameter))
 			{
-				InitialPageType = typeof(ModernShellPage),
-				NavigationParameter = parameters.IsSearchResultPage && !isTagSearch ? parameters.SearchPathParam : parameters.NavPathParam
-			};
+				TabBarItemParameter = new()
+				{
+					InitialPageType = typeof(ModernShellPage),
+					NavigationParameter = navigationParameter
+				};
+			}
 
 			if (parameters.IsLayoutSwitch)
 				FilesystemViewModel_DirectoryInfoUpdated(this, EventArgs.Empty);
@@ -211,18 +242,22 @@ namespace Files.App.Views.Shells
 
 		public override void Back_Click()
 		{
-			ToolbarViewModel.CanGoBack = false;
 			if (!ItemDisplayFrame.CanGoBack)
+			{
+				ToolbarViewModel.CanGoBack = false;
 				return;
+			}
 
 			NavigateHistory(isBack: true);
 		}
 
 		public override void Forward_Click()
 		{
-			ToolbarViewModel.CanGoForward = false;
 			if (!ItemDisplayFrame.CanGoForward)
+			{
+				ToolbarViewModel.CanGoForward = false;
 				return;
+			}
 
 			NavigateHistory(isBack: false);
 		}
@@ -231,7 +266,11 @@ namespace Files.App.Views.Shells
 		{
 			var sourceStack = isBack ? ItemDisplayFrame.BackStack : ItemDisplayFrame.ForwardStack;
 			if (sourceStack.Count == 0)
+			{
+				ToolbarViewModel.CanGoBack = ItemDisplayFrame.CanGoBack;
+				ToolbarViewModel.CanGoForward = ItemDisplayFrame.CanGoForward;
 				return;
+			}
 
 			var entry = sourceStack[^1];
 			var resolvedLayoutType = HandleBackForwardRequest(entry);
@@ -247,6 +286,8 @@ namespace Files.App.Views.Shells
 				var targetStack = isBack ? ItemDisplayFrame.ForwardStack : ItemDisplayFrame.BackStack;
 				sourceStack.RemoveAt(sourceStack.Count - 1);
 				targetStack.Add(new PageStackEntry(entry.SourcePageType, current.Copy(), new SuppressNavigationTransitionInfo()));
+				ToolbarViewModel.CanGoBack = ItemDisplayFrame.CanGoBack;
+				ToolbarViewModel.CanGoForward = ItemDisplayFrame.CanGoForward;
 
 				var navigationArgs = ReferenceEquals(targetArgs, current) ? targetArgs.Copy() : targetArgs;
 				navigationArgs.IsLayoutSwitch = false;
@@ -255,9 +296,7 @@ namespace Files.App.Views.Shells
 				current.IsLayoutSwitch = false;
 
 				_ = layoutPage.NavigateToDirectoryInPlaceAsync(navigationArgs, isParentNavigation: IsParentOf(targetPath, previousPath));
-				UpdateNavigationState(navigationArgs);
-				ToolbarViewModel.CanGoBack = ItemDisplayFrame.CanGoBack;
-				ToolbarViewModel.CanGoForward = ItemDisplayFrame.CanGoForward;
+				UpdateNavigationState(navigationArgs, isInPlace: true);
 				return;
 			}
 
@@ -271,6 +310,12 @@ namespace Files.App.Views.Shells
 				if (ItemDisplayFrame.CanGoForward)
 					ItemDisplayFrame.GoForward();
 			}
+
+			if (entry.Parameter is not NavigationArguments { IsSearchResultPage: true })
+			{
+				ToolbarViewModel.CanGoBack = ItemDisplayFrame.CanGoBack;
+				ToolbarViewModel.CanGoForward = ItemDisplayFrame.CanGoForward;
+			}
 		}
 
 		public override void Up_Click()
@@ -278,13 +323,28 @@ namespace Files.App.Views.Shells
 			if (!ToolbarViewModel.CanNavigateToParent)
 				return;
 
-			ToolbarViewModel.CanNavigateToParent = false;
-			if (string.IsNullOrEmpty(ShellViewModel?.WorkingDirectory))
-				return;
+			var currentPath = _frameNavigationArguments is { IsSearchResultPage: false, NavPathParam: { Length: > 0 } navPath }
+				? navPath
+				: ShellViewModel?.WorkingDirectory;
 
-			bool isPathRooted = string.Equals(ShellViewModel.WorkingDirectory, PathNormalization.GetPathRoot(ShellViewModel.WorkingDirectory), StringComparison.OrdinalIgnoreCase);
+			if (string.IsNullOrEmpty(currentPath))
+			{
+				ToolbarViewModel.CanNavigateToParent = false;
+				return;
+			}
+
+			var currentRoot = PathNormalization.GetPathRoot(currentPath);
+			if (string.IsNullOrEmpty(currentRoot))
+			{
+				ToolbarViewModel.CanNavigateToParent = false;
+				return;
+			}
+
+			bool isPathRooted = string.Equals(currentPath, currentRoot, StringComparison.OrdinalIgnoreCase);
 			if (isPathRooted)
 			{
+				ToolbarViewModel.CanNavigateToParent = false;
+				ResetLoadingIndicator();
 				ItemDisplayFrame.Navigate(
 					typeof(HomePage),
 					new NavigationArguments()
@@ -296,17 +356,20 @@ namespace Files.App.Views.Shells
 			}
 			else
 			{
-				string parentDirectoryOfPath = ShellViewModel.WorkingDirectory.TrimEnd('\\', '/');
+				string parentDirectoryOfPath = currentPath.TrimEnd('\\', '/');
 
 				var lastSlashIndex = parentDirectoryOfPath.LastIndexOf('\\');
 				if (lastSlashIndex == -1)
 					lastSlashIndex = parentDirectoryOfPath.LastIndexOf('/');
 				if (lastSlashIndex != -1)
-					parentDirectoryOfPath = ShellViewModel.WorkingDirectory.Remove(lastSlashIndex);
+					parentDirectoryOfPath = parentDirectoryOfPath.Remove(lastSlashIndex);
 				if (parentDirectoryOfPath.EndsWith(':'))
 					parentDirectoryOfPath += '\\';
 
-				SelectSidebarItemFromPath();
+				var parentRoot = PathNormalization.GetPathRoot(parentDirectoryOfPath);
+				var isRecycleBin = parentDirectoryOfPath.StartsWith(Constants.UserEnvironmentPaths.RecycleBinPath, StringComparison.Ordinal);
+				ToolbarViewModel.CanNavigateToParent = !(string.IsNullOrEmpty(parentRoot) || isRecycleBin);
+
 				var pageType = InstanceViewModel.FolderSettings.GetLayoutType(parentDirectoryOfPath);
 				NavigateDirectory(pageType, new NavigationArguments
 				{
@@ -332,6 +395,7 @@ namespace Files.App.Views.Shells
 
 		public override void NavigateHome()
 		{
+			ResetLoadingIndicator();
 			ItemDisplayFrame.Navigate(
 				typeof(HomePage),
 				new NavigationArguments()
@@ -344,6 +408,7 @@ namespace Files.App.Views.Shells
 
 		public override void NavigateToReleaseNotes()
 		{
+			ResetLoadingIndicator();
 			ItemDisplayFrame.Navigate(
 				typeof(ReleaseNotesPage),
 				new NavigationArguments()
@@ -356,6 +421,7 @@ namespace Files.App.Views.Shells
 
 		public override void NavigateToSettings(string? selectItem = null)
 		{
+			ResetLoadingIndicator();
 			ItemDisplayFrame.Navigate(
 				typeof(SettingsPage),
 				new NavigationArguments()
@@ -376,8 +442,10 @@ namespace Files.App.Views.Shells
 			if (sourcePageType is null && !string.IsNullOrEmpty(navigationPath))
 				sourcePageType = InstanceViewModel.FolderSettings.GetLayoutType(navigationPath);
 
+			string? targetPath;
 			if (navArgs is not null && navArgs.AssociatedTabInstance is not null)
 			{
+				targetPath = navArgs.IsSearchResultPage ? navArgs.SearchPathParam : navArgs.NavPathParam;
 				NavigateDirectory(sourcePageType, navArgs);
 			}
 			else
@@ -396,6 +464,7 @@ namespace Files.App.Views.Shells
 					return;
 				}
 
+				targetPath = navigationPath;
 				NavigateDirectory(sourcePageType, new NavigationArguments
 				{
 					NavPathParam = navigationPath,
@@ -403,7 +472,7 @@ namespace Files.App.Views.Shells
 				});
 			}
 
-			ToolbarViewModel.PathControlDisplayText = shellViewModel.WorkingDirectory;
+			ToolbarViewModel.PathControlDisplayText = targetPath ?? shellViewModel.WorkingDirectory;
 		}
 
 		private void NavigateDirectory(Type? pageType, NavigationArguments args, bool isParentNavigation = false)
@@ -419,17 +488,22 @@ namespace Files.App.Views.Shells
 				// previous location before retargeting that parameter while keeping the page mounted.
 				ItemDisplayFrame.BackStack.Add(new PageStackEntry(ItemDisplayFrame.CurrentSourcePageType, current.Copy(), new SuppressNavigationTransitionInfo()));
 				ItemDisplayFrame.ForwardStack.Clear();
+				ToolbarViewModel.CanGoBack = ItemDisplayFrame.CanGoBack;
+				ToolbarViewModel.CanGoForward = ItemDisplayFrame.CanGoForward;
 				current.NavPathParam = path;
 				current.SelectItems = args.SelectItems;
 				current.IsLayoutSwitch = false;
 				_ = layoutPage.NavigateToDirectoryInPlaceAsync(args, isParentNavigation);
-				UpdateNavigationState(args);
-				ToolbarViewModel.CanGoBack = ItemDisplayFrame.CanGoBack;
-				ToolbarViewModel.CanGoForward = ItemDisplayFrame.CanGoForward;
+				UpdateNavigationState(args, isInPlace: true);
 				return;
 			}
 
 			ItemDisplayFrame.Navigate(pageType, args, new SuppressNavigationTransitionInfo());
+			if (!args.IsSearchResultPage)
+			{
+				ToolbarViewModel.CanGoBack = ItemDisplayFrame.CanGoBack;
+				ToolbarViewModel.CanGoForward = ItemDisplayFrame.CanGoForward;
+			}
 		}
 
 		[DynamicWindowsRuntimeCast(typeof(BaseLayoutPage))]

@@ -15,6 +15,20 @@ namespace Files.App.Data.Contexts
 
 		private ShellViewModel? filesystemViewModel;
 
+		private Type pageLayoutType = typeof(DetailsLayoutPage);
+		private ListedItem? folder;
+		private bool hasItem;
+		private bool canRefresh;
+		private bool canGoBack;
+		private bool canGoForward;
+		private bool canNavigateToParent;
+		private bool canCreateItem;
+		private bool isMultiPaneAvailable;
+		private bool isMultiPaneActive;
+		private bool isGitRepository;
+		private bool canExecuteGitAction;
+		private string? solutionFilePath;
+
 		public IShellPage? ShellPage => context?.ActivePaneOrColumn;
 
 		public Type PageLayoutType => ShellPage?.CurrentPageType ?? typeof(DetailsLayoutPage);
@@ -59,6 +73,7 @@ namespace Files.App.Data.Contexts
 			GitHelpers.IsExecutingGitActionChanged += GitHelpers_IsExecutingGitActionChanged;
 
 			Update();
+			folder = Folder;
 		}
 
 		// XAML bindings can be torn down during navigation/tab switches; swallow the resulting COMException
@@ -78,7 +93,7 @@ namespace Files.App.Data.Contexts
 
 		private void GitHelpers_IsExecutingGitActionChanged(object? sender, PropertyChangedEventArgs e)
 		{
-			OnPropertyChanged(nameof(CanExecuteGitAction));
+			NotifyIfChanged(ref canExecuteGitAction, CanExecuteGitAction, nameof(CanExecuteGitAction));
 		}
 
 		private void Context_Changing(object? sender, EventArgs e)
@@ -119,7 +134,7 @@ namespace Files.App.Data.Contexts
 
 			Update();
 			OnPropertyChanged(nameof(ShellPage));
-			OnPropertyChanged(nameof(Folder));
+			NotifyIfChanged(ref folder, Folder, nameof(Folder));
 		}
 
 		private void Page_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -127,24 +142,30 @@ namespace Files.App.Data.Contexts
 			switch (e.PropertyName)
 			{
 				case nameof(ShellPage.CurrentPageType):
-					OnPropertyChanged(nameof(PageLayoutType));
+					NotifyIfChanged(ref pageLayoutType, PageLayoutType, nameof(PageLayoutType));
 					break;
 				case nameof(ShellPage.PaneHolder):
-					OnPropertyChanged(nameof(IsMultiPaneAvailable));
-					OnPropertyChanged(nameof(IsMultiPaneActive));
+					NotifyIfChanged(ref isMultiPaneAvailable, IsMultiPaneAvailable, nameof(IsMultiPaneAvailable));
+					NotifyIfChanged(ref isMultiPaneActive, IsMultiPaneActive, nameof(IsMultiPaneActive));
 					break;
 			}
 		}
 
-		private void Page_ContentChanged(object? sender, TabBarItemParameter e) => Update();
+		private void Page_ContentChanged(object? sender, TabBarItemParameter e)
+		{
+			Update();
+			NotifyIfChanged(ref folder, Folder, nameof(Folder));
+		}
 
 		private void PaneHolder_PropertyChanged(object? sender, PropertyChangedEventArgs e)
 		{
 			switch (e.PropertyName)
 			{
 				case nameof(IShellPanesPage.IsMultiPaneAvailable):
+					NotifyIfChanged(ref isMultiPaneAvailable, IsMultiPaneAvailable, nameof(IsMultiPaneAvailable));
+					break;
 				case nameof(IShellPanesPage.IsMultiPaneActive):
-					OnPropertyChanged(e.PropertyName);
+					NotifyIfChanged(ref isMultiPaneActive, IsMultiPaneActive, nameof(IsMultiPaneActive));
 					break;
 			}
 		}
@@ -166,8 +187,8 @@ namespace Files.App.Data.Contexts
 					UpdatePageType();
 					break;
 				case nameof(CurrentInstanceViewModel.IsGitRepository):
-					OnPropertyChanged(nameof(IsGitRepository));
-					OnPropertyChanged(nameof(CanExecuteGitAction));
+					NotifyIfChanged(ref isGitRepository, IsGitRepository, nameof(IsGitRepository));
+					NotifyIfChanged(ref canExecuteGitAction, CanExecuteGitAction, nameof(CanExecuteGitAction));
 					break;
 			}
 		}
@@ -177,11 +198,19 @@ namespace Files.App.Data.Contexts
 			switch (e.PropertyName)
 			{
 				case nameof(NavigationToolbarViewModel.CanGoBack):
+					NotifyIfChanged(ref canGoBack, CanGoBack, nameof(CanGoBack));
+					break;
 				case nameof(NavigationToolbarViewModel.CanGoForward):
+					NotifyIfChanged(ref canGoForward, CanGoForward, nameof(CanGoForward));
+					break;
 				case nameof(NavigationToolbarViewModel.CanNavigateToParent):
+					NotifyIfChanged(ref canNavigateToParent, CanNavigateToParent, nameof(CanNavigateToParent));
+					break;
 				case nameof(NavigationToolbarViewModel.HasItem):
+					NotifyIfChanged(ref hasItem, HasItem, nameof(HasItem));
+					break;
 				case nameof(NavigationToolbarViewModel.CanRefresh):
-					OnPropertyChanged(e.PropertyName);
+					NotifyIfChanged(ref canRefresh, CanRefresh, nameof(CanRefresh));
 					break;
 				case nameof(NavigationToolbarViewModel.SelectedItems):
 					UpdateSelectedItems();
@@ -194,10 +223,10 @@ namespace Files.App.Data.Contexts
 			switch (e.PropertyName)
 			{
 				case nameof(ShellViewModel.CurrentFolder):
-					OnPropertyChanged(nameof(Folder));
+					NotifyIfChanged(ref folder, Folder, nameof(Folder));
 					break;
 				case nameof(ShellViewModel.SolutionFilePath):
-					OnPropertyChanged(nameof(SolutionFilePath));
+					NotifyIfChanged(ref solutionFilePath, SolutionFilePath, nameof(SolutionFilePath));
 					break;
 			}
 		}
@@ -207,16 +236,26 @@ namespace Files.App.Data.Contexts
 			UpdatePageType();
 			UpdateSelectedItems();
 
-			OnPropertyChanged(nameof(HasItem));
-			OnPropertyChanged(nameof(CanGoBack));
-			OnPropertyChanged(nameof(CanGoForward));
-			OnPropertyChanged(nameof(CanNavigateToParent));
-			OnPropertyChanged(nameof(CanRefresh));
-			OnPropertyChanged(nameof(CanCreateItem));
-			OnPropertyChanged(nameof(IsMultiPaneAvailable));
-			OnPropertyChanged(nameof(IsMultiPaneActive));
-			OnPropertyChanged(nameof(IsGitRepository));
-			OnPropertyChanged(nameof(CanExecuteGitAction));
+			NotifyIfChanged(ref pageLayoutType, PageLayoutType, nameof(PageLayoutType));
+			NotifyIfChanged(ref hasItem, HasItem, nameof(HasItem));
+			NotifyIfChanged(ref canGoBack, CanGoBack, nameof(CanGoBack));
+			NotifyIfChanged(ref canGoForward, CanGoForward, nameof(CanGoForward));
+			NotifyIfChanged(ref canNavigateToParent, CanNavigateToParent, nameof(CanNavigateToParent));
+			NotifyIfChanged(ref canRefresh, CanRefresh, nameof(CanRefresh));
+			NotifyIfChanged(ref isMultiPaneAvailable, IsMultiPaneAvailable, nameof(IsMultiPaneAvailable));
+			NotifyIfChanged(ref isMultiPaneActive, IsMultiPaneActive, nameof(IsMultiPaneActive));
+			NotifyIfChanged(ref isGitRepository, IsGitRepository, nameof(IsGitRepository));
+			NotifyIfChanged(ref canExecuteGitAction, CanExecuteGitAction, nameof(CanExecuteGitAction));
+			NotifyIfChanged(ref solutionFilePath, SolutionFilePath, nameof(SolutionFilePath));
+		}
+
+		private void NotifyIfChanged<T>(ref T lastValue, T currentValue, string propertyName)
+		{
+			if (!EqualityComparer<T>.Default.Equals(lastValue, currentValue))
+			{
+				lastValue = currentValue;
+				OnPropertyChanged(propertyName);
+			}
 		}
 
 		private void UpdatePageType()
@@ -237,7 +276,7 @@ namespace Files.App.Data.Contexts
 				_ => ContentPageTypes.Folder,
 			};
 			SetProperty(ref pageType, type, nameof(PageType));
-			OnPropertyChanged(nameof(CanCreateItem));
+			NotifyIfChanged(ref canCreateItem, CanCreateItem, nameof(CanCreateItem));
 		}
 
 		private void UpdateSelectedItems()
@@ -245,7 +284,8 @@ namespace Files.App.Data.Contexts
 			bool oldHasSelection = HasSelection;
 			ListedItem? oldSelectedItem = SelectedItem;
 
-			IReadOnlyList<ListedItem> items = ShellPage?.ToolbarViewModel?.SelectedItems?.AsReadOnly() ?? emptyItems;
+			var rawItems = ShellPage?.ToolbarViewModel?.SelectedItems;
+			IReadOnlyList<ListedItem> items = rawItems is { Count: > 0 } ? rawItems.AsReadOnly() : emptyItems;
 			if (SetProperty(ref selectedItems, items, nameof(SelectedItems)))
 			{
 				if (HasSelection != oldHasSelection)

@@ -656,6 +656,14 @@ namespace Files.App.Views.Layouts
 			_ = shellViewModel.WarmFolderIconAsync();
 			var navigationPath = args.NavPathParam;
 			var previousDir = shellViewModel.WorkingDirectory;
+			if (!string.IsNullOrWhiteSpace(navigationPath))
+			{
+				var targetPathRoot = GetPathRoot(navigationPath);
+				var isTargetRecycleBin = navigationPath.StartsWith(Constants.UserEnvironmentPaths.RecycleBinPath, StringComparison.Ordinal);
+				parentShellPage.ToolbarViewModel.CanNavigateToParent = !(string.IsNullOrEmpty(targetPathRoot) || isTargetRecycleBin);
+				parentShellPage.ToolbarViewModel.PathControlDisplayText = navigationPath;
+			}
+
 			await shellViewModel.SetWorkingDirectoryAsync(navigationPath,
 				overlapDirectoryLoad: !args.IsLayoutSwitch || previousDir != navigationPath);
 			if (isDisposed || navigationArguments != args)
@@ -717,7 +725,8 @@ namespace Files.App.Views.Layouts
 			model.UpdateGroupOptions();
 			UpdateCollectionViewSource();
 			settings.IsLayoutModeChanging = false;
-			SetSelectedItemsOnNavigation();
+			if (args.IsLayoutSwitch)
+				SetSelectedItemsOnNavigation();
 		}
 
 		private void OnContextRequestedForPlacement(UIElement sender, ContextRequestedEventArgs e)
@@ -1733,10 +1742,10 @@ namespace Files.App.Views.Layouts
 			}
 			else
 			{
-				ZoomIn();
-
 				if (!CollectionViewSource.IsSourceGrouped && ReferenceEquals(CollectionViewSource.Source, shellViewModel.FilesAndFolders))
 					return;
+
+				ZoomIn();
 
 				var newSource = new CollectionViewSource()
 				{

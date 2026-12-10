@@ -21,6 +21,12 @@ namespace Files.App.Views.Shells
 	{
 		private DispatcherQueueTimer? _updateDateDisplayTimer;
 
+		private DispatcherQueueTimer? _loadingIndicatorTimer;
+
+		private bool _isLoadingItems;
+
+		private bool _isTabLoadingIndicatorActive;
+
 		private DateTimeFormats _lastDateTimeFormats;
 
 		private Task _gitFetch = Task.CompletedTask;
@@ -240,7 +246,10 @@ namespace Files.App.Views.Shells
 
 			// Ticks dispatched during dispatcher queue shutdown crash in CoreMessaging
 			if (App.AppModel.IsMainWindowClosed)
+			{
 				_updateDateDisplayTimer?.Stop();
+				_loadingIndicatorTimer?.Stop();
+			}
 			else if (IsCurrentInstance)
 				_updateDateDisplayTimer?.Start();
 		}
@@ -497,6 +506,10 @@ namespace Files.App.Views.Shells
 					var trimmedNewDir = newWorkingDir.TrimPath();
 					if (!string.IsNullOrEmpty(trimmedNewDir))
 					{
+						var lastPath = pathComponents[^1].Path.TrimPath();
+						if (string.Equals(lastPath, trimmedNewDir, StringComparison.OrdinalIgnoreCase))
+							return;
+
 						// Fast path: navigated to any already-resolved ancestor in the breadcrumb bar.
 						for (int i = pathComponents.Count - 2; i >= 0; i--)
 						{
@@ -516,7 +529,6 @@ namespace Files.App.Views.Shells
 						}
 
 						// Fast path: navigated to a direct child of the current breadcrumb tail.
-						var lastPath = pathComponents[^1].Path.TrimPath();
 						if (!string.IsNullOrEmpty(lastPath) &&
 							trimmedNewDir.Length > lastPath.Length + 1 &&
 							trimmedNewDir.StartsWith(lastPath, StringComparison.OrdinalIgnoreCase) &&
@@ -684,6 +696,9 @@ namespace Files.App.Views.Shells
 
 		public virtual void Back_Click()
 		{
+			if (!ItemDisplay.CanGoBack)
+				return;
+
 			var previousPageContent = ItemDisplay.BackStack[ItemDisplay.BackStack.Count - 1];
 			HandleBackForwardRequest(previousPageContent);
 
@@ -693,6 +708,9 @@ namespace Files.App.Views.Shells
 
 		public virtual void Forward_Click()
 		{
+			if (!ItemDisplay.CanGoForward)
+				return;
+
 			var incomingPageContent = ItemDisplay.ForwardStack[ItemDisplay.ForwardStack.Count - 1];
 			HandleBackForwardRequest(incomingPageContent);
 
@@ -754,10 +772,11 @@ namespace Files.App.Views.Shells
 			switch (e.Status)
 			{
 				case ItemLoadStatusChangedEventArgs.ItemLoadStatus.Starting:
-					ToolbarViewModel.CanRefresh = false;
-					SetLoadingIndicatorForTabs(true);
+					_isLoadingItems = true;
+					ScheduleLoadingIndicator(restartTimer: true);
 					break;
 				case ItemLoadStatusChangedEventArgs.ItemLoadStatus.InProgress:
+					_isLoadingItems = true;
 					var columnCanNavigateBackward = false;
 					var columnCanNavigateForward = false;
 					if (SlimContentPage is ColumnsLayoutPage browser)
@@ -767,9 +786,11 @@ namespace Files.App.Views.Shells
 					}
 					ToolbarViewModel.CanGoBack = ItemDisplay.CanGoBack || columnCanNavigateBackward;
 					ToolbarViewModel.CanGoForward = ItemDisplay.CanGoForward || columnCanNavigateForward;
-					SetLoadingIndicatorForTabs(true);
+					ScheduleLoadingIndicator(restartTimer: false);
 					break;
 				case ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete:
+					_isLoadingItems = false;
+					_loadingIndicatorTimer?.Stop();
 					SetLoadingIndicatorForTabs(false);
 
 					if (ContentPage is not null)
@@ -778,7 +799,9 @@ namespace Files.App.Views.Shells
 					ToolbarViewModel.CanRefresh = true;
 					// Select previous directory
 					var path = e.Path;
-					if (path is not null &&
+					if (ContentPage is not null &&
+						userSettingsService.FoldersSettingsService.ScrollToPreviousFolderWhenNavigatingUp &&
+						path is not null &&
 						!string.IsNullOrWhiteSpace(e.PreviousDirectory) &&
 						e.PreviousDirectory.Contains(
 							path,
@@ -813,9 +836,17 @@ namespace Files.App.Views.Shells
 							folderToSelect = folderToSelect.Remove(folderToSelect.Length - 1, 1);
 
 						var shellViewModel = this.GetRequiredShellViewModel();
-						var itemToSelect = shellViewModel.FilesAndFolders.ToList().FirstOrDefault((item) => item.ItemPath == folderToSelect);
+						ListedItem? itemToSelect = null;
+						foreach (var item in shellViewModel.FilesAndFolders)
+						{
+							if (item.ItemPath == folderToSelect)
+							{
+								itemToSelect = item;
+								break;
+							}
+						}
 
-						if (itemToSelect is not null && ContentPage is not null && userSettingsService.FoldersSettingsService.ScrollToPreviousFolderWhenNavigatingUp)
+						if (itemToSelect is not null)
 						{
 							ContentPage.ItemManipulationModel.SetSelectedItem(itemToSelect);
 							ContentPage.ItemManipulationModel.ScrollIntoView(itemToSelect);
@@ -889,9 +920,49 @@ namespace Files.App.Views.Shells
 				ToolbarViewModel.PathControlDisplayText = Strings.Home.GetLocalizedResource();
 		}
 
+		private void ScheduleLoadingIndicator(bool restartTimer)
+		{
+			if (_isTabLoadingIndicatorActive || isDisposed || App.AppModel.IsMainWindowClosed)
+				return;
+
+			if (_loadingIndicatorTimer is null)
+			{
+				_loadingIndicatorTimer = DispatcherQueue.CreateTimer();
+				_loadingIndicatorTimer.Interval = TimeSpan.FromMilliseconds(100);
+				_loadingIndicatorTimer.IsRepeating = false;
+				_loadingIndicatorTimer.Tick += LoadingIndicatorTimer_Tick;
+			}
+
+			if (restartTimer)
+				_loadingIndicatorTimer.Stop();
+
+			if (!_loadingIndicatorTimer.IsRunning)
+				_loadingIndicatorTimer.Start();
+		}
+
+		private void LoadingIndicatorTimer_Tick(DispatcherQueueTimer sender, object args)
+		{
+			if (!_isLoadingItems || isDisposed || App.AppModel.IsMainWindowClosed)
+				return;
+
+			ToolbarViewModel.CanRefresh = false;
+			SetLoadingIndicatorForTabs(true);
+		}
+
+		protected void ResetLoadingIndicator()
+		{
+			_isLoadingItems = false;
+			_loadingIndicatorTimer?.Stop();
+			SetLoadingIndicatorForTabs(false);
+		}
+
 		[DynamicWindowsRuntimeCast(typeof(Frame))]
 		protected void SetLoadingIndicatorForTabs(bool isLoading)
 		{
+			if (_isTabLoadingIndicatorActive == isLoading)
+				return;
+
+			_isTabLoadingIndicatorActive = isLoading;
 			try
 			{
 				var mainPage = (MainWindow.Instance.Content as Frame)?.Content as MainPage
@@ -1013,6 +1084,14 @@ namespace Files.App.Views.Shells
 			GitHelpers.GitFetchCompleted -= FilesystemViewModel_GitDirectoryUpdated;
 
 			App.AppModel.PropertyChanged -= AppModel_PropertyChanged;
+
+			_isLoadingItems = false;
+			_loadingIndicatorTimer?.Stop();
+			if (_loadingIndicatorTimer is not null)
+			{
+				_loadingIndicatorTimer.Tick -= LoadingIndicatorTimer_Tick;
+				_loadingIndicatorTimer = null;
+			}
 
 			_updateDateDisplayTimer?.Stop();
 			if (_updateDateDisplayTimer is not null)

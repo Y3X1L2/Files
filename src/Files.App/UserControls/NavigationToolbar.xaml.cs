@@ -47,6 +47,7 @@ namespace Files.App.UserControls
 		public NavigationToolbar()
 		{
 			InitializeComponent();
+			Unloaded += NavToolbar_Unloaded;
 		}
 
 		// Methods
@@ -57,8 +58,14 @@ namespace Files.App.UserControls
 		private void NavToolbar_Loading(FrameworkElement _, object e)
 		{
 			Loading -= NavToolbar_Loading;
-			if (OngoingTasksViewModel is not null)
+			if (OngoingTasksViewModel is not null && userSettingsService.AppSettingsService.ShowStatusCenterTeachingTip)
 				OngoingTasksViewModel.NewItemAdded += OngoingTasksActions_ProgressBannerPosted;
+		}
+
+		private void NavToolbar_Unloaded(object sender, RoutedEventArgs e)
+		{
+			if (OngoingTasksViewModel is not null)
+				OngoingTasksViewModel.NewItemAdded -= OngoingTasksActions_ProgressBannerPosted;
 		}
 
 		private void OngoingTasksActions_ProgressBannerPosted(object? _, StatusCenterItem e)
@@ -425,7 +432,8 @@ namespace Files.App.UserControls
 				// Initialize with current working directory or fallback to home path
 				viewModel.PathText = pendingText ?? GetDefaultPathText();
 
-				await DispatcherQueue.EnqueueOrInvokeAsync(viewModel.PopulateOmnibarSuggestionsForPathMode);
+				if (Omnibar.IsFocused)
+					await DispatcherQueue.EnqueueOrInvokeAsync(viewModel.PopulateOmnibarSuggestionsForPathMode);
 			}
 			else if (e.NewMode == OmnibarCommandPaletteMode)
 			{

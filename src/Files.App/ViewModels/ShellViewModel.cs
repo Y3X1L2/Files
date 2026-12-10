@@ -1071,7 +1071,11 @@ namespace Files.App.ViewModels
 		public void CancelLoadAndClearFiles()
 		{
 			Debug.WriteLine("CancelLoadAndClearFiles");
+			activeLoadGeneration++;
+			var wasLoading = IsLoadingItems;
 			CancelPendingOperations(clearCollections: true);
+			if (wasLoading && !isDisposed)
+				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete });
 		}
 
 		private void CancelPendingOperations(bool clearCollections)
@@ -1552,6 +1556,7 @@ namespace Files.App.ViewModels
 			FilesAndFolders.GetExtendedGroupHeaderInfo = groupInfoSelector.Item2;
 		}
 
+		private long activeLoadGeneration;
 		private bool isLoadingItems = false;
 		public bool IsLoadingItems
 		{
@@ -2947,12 +2952,22 @@ namespace Files.App.ViewModels
 			HasNoWatcher = false;
 			IsLocationUnavailable = false;
 			StopWatchingForLocationRestoration();
-			ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Starting });
 
-			CancelLoadAndClearFiles();
+			var wasLoading = IsLoadingItems;
+			CancelPendingOperations(clearCollections: true);
 
 			if (string.IsNullOrEmpty(path))
+			{
+				activeLoadGeneration++;
+				if (wasLoading && !isDisposed)
+					ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete });
 				return;
+			}
+
+			var loadGeneration = ++activeLoadGeneration;
+			var completedNotified = false;
+			IsLoadingItems = true;
+			ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Starting });
 
 			var cancellationToken = addFilesCTS.Token;
 			try
@@ -2961,6 +2976,11 @@ namespace Files.App.ViewModels
 			}
 			catch (OperationCanceledException)
 			{
+				if (loadGeneration == activeLoadGeneration)
+				{
+					IsLoadingItems = false;
+					ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete });
+				}
 				return;
 			}
 
@@ -3008,8 +3028,9 @@ namespace Files.App.ViewModels
 					currentDirectorySnapshotDirty = false;
 					currentDirectorySnapshotSaved = false;
 				}
-				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete, PreviousDirectory = previousDir, Path = path });
+				completedNotified = true;
 				IsLoadingItems = false;
+				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete, PreviousDirectory = previousDir, Path = path });
 				TrySaveCurrentDirectorySnapshot();
 			}
 			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -3024,6 +3045,11 @@ namespace Files.App.ViewModels
 					{
 						IsLoadingItems = false;
 						DirectoryInfoUpdated?.Invoke(this, EventArgs.Empty);
+					}
+					if (!completedNotified && loadGeneration == activeLoadGeneration)
+					{
+						IsLoadingItems = false;
+						ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete });
 					}
 				}
 				finally
@@ -3082,10 +3108,14 @@ namespace Files.App.ViewModels
 			HasNoWatcher = false;
 			IsLocationUnavailable = false;
 			StopWatchingForLocationRestoration();
-			ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Starting });
 
 			var gitProbe = postLoadCallback is not null ? workingDirectoryGitProbe : null;
 			CancelPendingOperations(clearCollections: false);
+
+			var loadGeneration = ++activeLoadGeneration;
+			var completedNotified = false;
+			IsLoadingItems = true;
+			ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Starting });
 
 			var cancellationToken = addFilesCTS.Token;
 			var reconciliationTask = Task.Run(
@@ -3100,6 +3130,11 @@ namespace Files.App.ViewModels
 			}
 			catch (OperationCanceledException)
 			{
+				if (loadGeneration == activeLoadGeneration)
+				{
+					IsLoadingItems = false;
+					ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete });
+				}
 				return;
 			}
 
@@ -3210,8 +3245,9 @@ namespace Files.App.ViewModels
 				});
 
 				cancellationToken.ThrowIfCancellationRequested();
-				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete, PreviousDirectory = previousDir, Path = path });
+				completedNotified = true;
 				IsLoadingItems = false;
+				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete, PreviousDirectory = previousDir, Path = path });
 			}
 			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
 			{
@@ -3225,6 +3261,11 @@ namespace Files.App.ViewModels
 					{
 						IsLoadingItems = false;
 						DirectoryInfoUpdated?.Invoke(this, EventArgs.Empty);
+					}
+					if (!completedNotified && loadGeneration == activeLoadGeneration)
+					{
+						IsLoadingItems = false;
+						ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete });
 					}
 				}
 				finally
@@ -5272,9 +5313,8 @@ namespace Files.App.ViewModels
 
 		public async Task SearchAsync(FolderSearch search)
 		{
-			ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Starting });
-
 			CancelSearch();
+			var loadGeneration = ++activeLoadGeneration;
 			var currentSearchCTS = searchCTS = new CancellationTokenSource();
 			var token = currentSearchCTS.Token;
 			loadedDirectoryPath = null;
@@ -5287,46 +5327,58 @@ namespace Files.App.ViewModels
 				() => LoadKnownTaggedPaths(WorkingDirectory),
 				LazyThreadSafetyMode.ExecutionAndPublication);
 			IsLoadingItems = true;
+			ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Starting });
 			IsSearchResults = true;
 			HasNoWatcher = true;
-			await ApplyFilesAndFoldersChangesAsync();
-			EmptyTextType = EmptyTextType.None;
-
-			SearchHeaderTitle = !string.IsNullOrEmpty(search.Query)
-				? string.Format(Strings.SearchResultsFor.GetLocalizedResource(), search.Query)
-				: string.Empty;
-
-			if (SearchIconBitmapImage is null)
-				SearchIconBitmapImage ??= await UIHelpers.GetSearchIconResource();
-
-			ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.InProgress });
-
-			// Stops late ticks from appending after the final apply
-			using var tickCTS = CancellationTokenSource.CreateLinkedTokenSource(token);
-			var tickToken = tickCTS.Token;
-			void Search_SearchTick(object? sender, IReadOnlyList<ListedItem> newItems) => _ = AppendSearchResultsAsync(newItems, tickToken);
-
-			var results = new List<ListedItem>();
-			search.DispatcherQueue = dispatcherQueue;
-			search.SearchTick += Search_SearchTick;
-			await search.SearchAsync(results, token);
-			search.SearchTick -= Search_SearchTick;
-			tickCTS.Cancel();
-
-			if (!token.IsCancellationRequested)
+			try
 			{
-				await PreloadIconsAsync(results);
-				filesAndFolders = new ConcurrentCollection<ListedItem>(results);
-
-				await OrderFilesAndFoldersAsync();
 				await ApplyFilesAndFoldersChangesAsync();
-			}
+				EmptyTextType = EmptyTextType.None;
 
-			// A newer search owns the loading state
-			if (ReferenceEquals(searchCTS, currentSearchCTS))
+				SearchHeaderTitle = !string.IsNullOrEmpty(search.Query)
+					? string.Format(Strings.SearchResultsFor.GetLocalizedResource(), search.Query)
+					: string.Empty;
+
+				if (SearchIconBitmapImage is null)
+					SearchIconBitmapImage ??= await UIHelpers.GetSearchIconResource();
+
+				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.InProgress });
+
+				// Stops late ticks from appending after the final apply
+				using var tickCTS = CancellationTokenSource.CreateLinkedTokenSource(token);
+				var tickToken = tickCTS.Token;
+				void Search_SearchTick(object? sender, IReadOnlyList<ListedItem> newItems) => _ = AppendSearchResultsAsync(newItems, tickToken);
+
+				var results = new List<ListedItem>();
+				search.DispatcherQueue = dispatcherQueue;
+				search.SearchTick += Search_SearchTick;
+				try
+				{
+					await search.SearchAsync(results, token);
+				}
+				finally
+				{
+					search.SearchTick -= Search_SearchTick;
+					tickCTS.Cancel();
+				}
+
+				if (!token.IsCancellationRequested)
+				{
+					await PreloadIconsAsync(results);
+					filesAndFolders = new ConcurrentCollection<ListedItem>(results);
+
+					await OrderFilesAndFoldersAsync();
+					await ApplyFilesAndFoldersChangesAsync();
+				}
+			}
+			finally
 			{
-				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete });
-				IsLoadingItems = false;
+				// A newer search or folder load owns the loading state
+				if (ReferenceEquals(searchCTS, currentSearchCTS) && loadGeneration == activeLoadGeneration)
+				{
+					IsLoadingItems = false;
+					ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.Complete });
+				}
 			}
 		}
 

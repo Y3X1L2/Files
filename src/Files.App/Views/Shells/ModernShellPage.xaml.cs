@@ -215,7 +215,12 @@ namespace Files.App.Views.Shells
 			}
 
 			if (parameters.IsLayoutSwitch)
+			{
+				if (ShellViewModel?.IsLoadingItems != true)
+					ResetLoadingIndicator();
+
 				FilesystemViewModel_DirectoryInfoUpdated(this, EventArgs.Empty);
+			}
 
 			// Update the ShellViewModel with the current working directory
 			// Fixes https://github.com/files-community/Files/issues/17469

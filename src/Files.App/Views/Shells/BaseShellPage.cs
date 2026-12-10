@@ -769,6 +769,12 @@ namespace Files.App.Views.Shells
 
 		protected void FilesystemViewModel_ItemLoadStatusChanged(object? sender, ItemLoadStatusChangedEventArgs e)
 		{
+			if (!DispatcherQueue.HasThreadAccess)
+			{
+				DispatcherQueue.TryEnqueue(() => FilesystemViewModel_ItemLoadStatusChanged(sender, e));
+				return;
+			}
+
 			switch (e.Status)
 			{
 				case ItemLoadStatusChangedEventArgs.ItemLoadStatus.Starting:
@@ -793,7 +799,7 @@ namespace Files.App.Views.Shells
 					_loadingIndicatorTimer?.Stop();
 					SetLoadingIndicatorForTabs(false);
 
-					if (ContentPage is not null)
+					if (e.Path is not null && ContentPage is not null)
 						ContentPage.ItemManipulationModel.ScrollToTop();
 
 					ToolbarViewModel.CanRefresh = true;
@@ -942,8 +948,11 @@ namespace Files.App.Views.Shells
 
 		private void LoadingIndicatorTimer_Tick(DispatcherQueueTimer sender, object args)
 		{
-			if (!_isLoadingItems || isDisposed || App.AppModel.IsMainWindowClosed)
+			if (!_isLoadingItems || ShellViewModel?.IsLoadingItems != true || isDisposed || App.AppModel.IsMainWindowClosed)
+			{
+				_isLoadingItems = false;
 				return;
+			}
 
 			ToolbarViewModel.CanRefresh = false;
 			SetLoadingIndicatorForTabs(true);
@@ -959,19 +968,44 @@ namespace Files.App.Views.Shells
 		[DynamicWindowsRuntimeCast(typeof(Frame))]
 		protected void SetLoadingIndicatorForTabs(bool isLoading)
 		{
-			if (_isTabLoadingIndicatorActive == isLoading)
+			if (isLoading && _isTabLoadingIndicatorActive)
 				return;
 
-			_isTabLoadingIndicatorActive = isLoading;
+			if (!isLoading && !_isTabLoadingIndicatorActive)
+				return;
+
 			try
 			{
-				var mainPage = (MainWindow.Instance.Content as Frame)?.Content as MainPage
-					?? throw new InvalidOperationException("The main page is not available for updating tab loading indicators.");
+				var mainPage = (MainWindow.Instance.Content as Frame)?.Content as MainPage;
+				if (mainPage is null)
+					return;
 
+				var applied = false;
+				var missingContainer = false;
 				foreach (var tabBar in mainPage.ViewModel.MultitaskingControls)
 				{
 					if (tabBar.Items.FirstOrDefault(item => item.TabItemContent == PaneHolder) is { } tabItem)
+					{
+						if (tabBar is BaseTabBar baseTabBar && baseTabBar.ContainerFromItem(tabItem) is null)
+						{
+							missingContainer = true;
+							continue;
+						}
+
 						tabBar.SetLoadingIndicatorStatus(tabItem, isLoading);
+						applied = true;
+					}
+				}
+
+				if (applied)
+					_isTabLoadingIndicatorActive = isLoading;
+				else if (!isLoading && missingContainer && !isDisposed && !App.AppModel.IsMainWindowClosed)
+				{
+					DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+					{
+						if (!_isLoadingItems && _isTabLoadingIndicatorActive && !isDisposed && !App.AppModel.IsMainWindowClosed)
+							SetLoadingIndicatorForTabs(false);
+					});
 				}
 			}
 			catch (COMException)

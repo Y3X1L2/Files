@@ -10,20 +10,39 @@ namespace Files.App.Services
 {
 	internal sealed class IconCacheService : IIconCacheService
 	{
+		private sealed class IconKeyComparer : IEqualityComparer<(string Key, uint Size)>
+		{
+			public static readonly IconKeyComparer Instance = new();
+
+			public bool Equals((string Key, uint Size) x, (string Key, uint Size) y)
+				=> x.Size == y.Size && string.Equals(x.Key, y.Key, StringComparison.OrdinalIgnoreCase);
+
+			public int GetHashCode((string Key, uint Size) obj)
+				=> HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Key), obj.Size);
+		}
+
 		// Dummy path to generate generic icons for files, executables, and shortcuts.
 		private static readonly string _dummyPath = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory)!, "x46696c6573");
 
-		private readonly ConcurrentDictionary<string, Lazy<Task<byte[]?>>> _cache = new();
-		private readonly ConcurrentDictionary<string, Lazy<Task<BitmapImage?>>> _imageCache = new();
+		private readonly ConcurrentDictionary<(string Key, uint Size), Lazy<Task<byte[]?>>> _cache = new(IconKeyComparer.Instance);
+		private readonly ConcurrentDictionary<(string Key, uint Size), Lazy<Task<BitmapImage?>>> _imageCache = new(IconKeyComparer.Instance);
 
 		public Task<byte[]?> GetIconAsync(string? itemPath, string? extension, bool isFolder, uint size)
 		{
 			var key = GetKey(extension, isFolder, size);
+			if (_cache.TryGetValue(key, out var existing))
+			{
+				var existingTask = existing.Value;
+				return existingTask.IsCompletedSuccessfully
+					? existingTask
+					: AwaitAndEvictOnFaultAsync(_cache, key, existing, existingTask);
+			}
+
 			return GetCachedAsync(_cache, key, () =>
 			{
 				// Cache generic icons by type across local, virtual and remote locations.
 				var iconPath = isFolder ? Environment.SystemDirectory : _dummyPath + extension;
-				return Task.Run(() => FileThumbnailHelper.GetIconAsync(iconPath, size, isFolder, IconOptions.ReturnIconOnly));
+				return FileThumbnailHelper.GetIconAsync(iconPath, size, isFolder, IconOptions.ReturnIconOnly);
 			});
 		}
 
@@ -34,12 +53,23 @@ namespace Files.App.Services
 				return Task.FromResult<BitmapImage?>(null);
 
 			var key = GetKey(extension, isFolder, size);
-			if (!loadIfMissing)
+			if (_imageCache.TryGetValue(key, out var existing))
 			{
-				return _imageCache.TryGetValue(key, out var request) && request.IsValueCreated
-					? request.Value
-					: Task.FromResult<BitmapImage?>(null);
+				if (!loadIfMissing)
+				{
+					return existing.IsValueCreated
+						? existing.Value
+						: Task.FromResult<BitmapImage?>(null);
+				}
+
+				var existingTask = existing.Value;
+				return existingTask.IsCompletedSuccessfully
+					? existingTask
+					: AwaitAndEvictOnFaultAsync(_imageCache, key, existing, existingTask);
 			}
+
+			if (!loadIfMissing)
+				return Task.FromResult<BitmapImage?>(null);
 
 			return GetCachedAsync(_imageCache, key, async () =>
 			{
@@ -48,21 +78,36 @@ namespace Files.App.Services
 			});
 		}
 
-		private static string GetKey(string? extension, bool isFolder, uint size)
-			=> $"{(isFolder ? ":folder:" : extension?.ToLowerInvariant() ?? ":noext:")}:{size}";
+		private static (string Key, uint Size) GetKey(string? extension, bool isFolder, uint size)
+			=> (isFolder ? ":folder:" : extension ?? ":noext:", size);
 
-		private static async Task<T?> GetCachedAsync<T>(
-			ConcurrentDictionary<string, Lazy<Task<T?>>> cache, string key, Func<Task<T?>> load) where T : class
+		private static Task<T?> GetCachedAsync<T>(
+			ConcurrentDictionary<(string Key, uint Size), Lazy<Task<T?>>> cache,
+			(string Key, uint Size) key,
+			Func<Task<T?>> load) where T : class
 		{
 			// Multiple rows becoming visible together share one Shell request and one bitmap decode per type.
 			var request = cache.GetOrAdd(key, static (_, factory) => new Lazy<Task<T?>>(factory), load);
+			var task = request.Value;
+			if (task.IsCompletedSuccessfully)
+				return task;
+
+			return AwaitAndEvictOnFaultAsync(cache, key, request, task);
+		}
+
+		private static async Task<T?> AwaitAndEvictOnFaultAsync<T>(
+			ConcurrentDictionary<(string Key, uint Size), Lazy<Task<T?>>> cache,
+			(string Key, uint Size) key,
+			Lazy<Task<T?>> request,
+			Task<T?> task) where T : class
+		{
 			try
 			{
-				return await request.Value;
+				return await task;
 			}
 			catch
 			{
-				cache.TryRemove(new KeyValuePair<string, Lazy<Task<T?>>>(key, request));
+				cache.TryRemove(new KeyValuePair<(string Key, uint Size), Lazy<Task<T?>>>(key, request));
 				throw;
 			}
 		}
@@ -71,6 +116,8 @@ namespace Files.App.Services
 		{
 			_cache.Clear();
 			_imageCache.Clear();
+			Win32Helper.ClearIconCaches();
+			BitmapHelper.ClearDecodedBitmapCache();
 		}
 	}
 }

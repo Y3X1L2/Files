@@ -282,6 +282,7 @@ namespace Files.App.Views.Layouts
 			(!item.IsFolder || item.IsArchive) && !item.IsShortcut && item is not AlternateStreamItem;
 
 		[DynamicWindowsRuntimeCast(typeof(ListViewItem))]
+		[DynamicWindowsRuntimeCast(typeof(FrameworkElement))]
 		[DynamicWindowsRuntimeCast(typeof(TextBlock))]
 		[DynamicWindowsRuntimeCast(typeof(TextBox))]
 		protected virtual void StartRenameItem(string itemNameTextBox)
@@ -298,7 +299,10 @@ namespace Files.App.Views.Layouts
 				return;
 
 			TextBlock? textBlock = listViewItem.FindDescendant("ItemName") as TextBlock;
-			TextBox? textBox = listViewItem.FindDescendant(itemNameTextBox) as TextBox;
+			// FindName inside the template namescope realizes x:Load="False" rename controls on demand.
+			TextBox? textBox = textBlock?.FindName(itemNameTextBox) as TextBox
+				?? (listViewItem.ContentTemplateRoot as FrameworkElement)?.FindName(itemNameTextBox) as TextBox
+				?? listViewItem.FindDescendant(itemNameTextBox) as TextBox;
 			if (textBlock is null || textBox is null)
 				throw new InvalidOperationException("The rename controls are not available for the selected item.");
 

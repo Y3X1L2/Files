@@ -3154,7 +3154,7 @@
     <value>您確定要在不保留屬性的情況下移動這些檔案嗎？</value>
   </data>
   <data name="ShowCheckboxesWhenSelectingItems" xml:space="preserve">
-    <value>選擇項目時顯示核取方塊</value>
+    <value>顯示項目選取核取方塊</value>
   </data>
   <data name="EditPathDescription" xml:space="preserve">
     <value>在 OmniBar 中編輯路徑</value>

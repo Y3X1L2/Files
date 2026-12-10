@@ -1,9 +1,11 @@
 // Copyright (c) Files Community
 // Licensed under the MIT License.
 
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
 using System.IO;
+using System.Runtime.CompilerServices;
 using Windows.Foundation.Metadata;
 using Windows.Graphics.Imaging;
 using Windows.Storage;
@@ -13,16 +15,87 @@ namespace Files.App.Helpers
 {
 	internal static class BitmapHelper
 	{
-		public static async Task<BitmapImage?> ToBitmapAsync(this byte[]? data, int decodeSize = -1)
+		private sealed class DecodedImageCacheEntry(DispatcherQueue dispatcherQueue)
 		{
-			if (data is null)
+			public DispatcherQueue DispatcherQueue { get; } = dispatcherQueue;
+			public BitmapImage? Image { get; set; }
+			public Task<BitmapImage?>? DecodeTask { get; set; }
+		}
+
+		// Shares decoded BitmapImage instances when callers pass identical cached byte[] references (e.g. shell overlays and system icons)
+		private static readonly ConditionalWeakTable<byte[], DecodedImageCacheEntry> _decodedBitmapCache = new();
+
+		internal static void ClearDecodedBitmapCache()
+			=> _decodedBitmapCache.Clear();
+
+		public static Task<BitmapImage?> ToBitmapAsync(this byte[]? data, int decodeSize = -1)
+		{
+			if (data is null || data.Length == 0)
+				return Task.FromResult<BitmapImage?>(null);
+
+			if (decodeSize <= 0 && DispatcherQueue.GetForCurrentThread() is { } dispatcherQueue)
 			{
-				return null;
+				if (_decodedBitmapCache.TryGetValue(data, out var existing))
+				{
+					if (Equals(existing.DispatcherQueue, dispatcherQueue))
+					{
+						if (existing.Image is { } cachedImage)
+							return Task.FromResult<BitmapImage?>(cachedImage);
+
+						if (existing.DecodeTask is { } pendingTask)
+							return pendingTask;
+					}
+					else
+					{
+						return DecodeBitmapAsync(data, decodeSize);
+					}
+				}
+
+				var entry = new DecodedImageCacheEntry(dispatcherQueue);
+				if (_decodedBitmapCache.TryAdd(data, entry))
+				{
+					var decodeTask = DecodeAndCacheAsync(data, entry);
+					if (!decodeTask.IsCompleted)
+						entry.DecodeTask = decodeTask;
+
+					return decodeTask;
+				}
+
+				if (_decodedBitmapCache.TryGetValue(data, out existing) && Equals(existing.DispatcherQueue, dispatcherQueue))
+				{
+					if (existing.Image is { } cachedImage)
+						return Task.FromResult<BitmapImage?>(cachedImage);
+
+					if (existing.DecodeTask is { } pendingTask)
+						return pendingTask;
+				}
 			}
 
+			return DecodeBitmapAsync(data, decodeSize);
+		}
+
+		private static async Task<BitmapImage?> DecodeAndCacheAsync(byte[] data, DecodedImageCacheEntry entry)
+		{
+			var image = await DecodeBitmapAsync(data, -1);
+			if (image is not null)
+			{
+				entry.Image = image;
+				entry.DecodeTask = null;
+			}
+			else
+			{
+				entry.DecodeTask = null;
+				_decodedBitmapCache.Remove(data);
+			}
+
+			return image;
+		}
+
+		private static async Task<BitmapImage?> DecodeBitmapAsync(byte[] data, int decodeSize)
+		{
 			try
 			{
-				using var ms = new MemoryStream(data);
+				using var ms = new MemoryStream(data, writable: false);
 				var image = new BitmapImage();
 				if (decodeSize > 0)
 				{

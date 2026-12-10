@@ -134,11 +134,93 @@ namespace Files.App.Utils
 			set => SetProperty(ref customIconSource, value);
 		}
 
+		private static readonly object cutDimmedItemsLock = new();
+		private static readonly List<WeakReference<ListedItem>> cutDimmedItems = [];
+		private static bool hasCutDimmedItems;
+		internal static bool HasCutDimmedItems => Volatile.Read(ref hasCutDimmedItems);
+
+		private bool isCutDimmed;
 		private double opacity;
 		public double Opacity
 		{
 			get => opacity;
-			set => SetProperty(ref opacity, value);
+			set
+			{
+				var previousOpacity = opacity;
+				if (SetProperty(ref opacity, value))
+				{
+					if (previousOpacity > 0 && value < 1.0 && !IsHiddenItem)
+						MarkCutDimmed();
+					else if (Volatile.Read(ref isCutDimmed) && value >= 1.0)
+						UnmarkCutDimmed();
+				}
+			}
+		}
+
+		internal void ResetCutOpacity()
+		{
+			UnmarkCutDimmed();
+			Opacity = IsHiddenItem ? Constants.UI.DimItemOpacity : 1.0d;
+		}
+
+		internal static List<ListedItem>? SnapshotCutDimmedItems()
+		{
+			if (!HasCutDimmedItems)
+				return null;
+
+			lock (cutDimmedItemsLock)
+			{
+				List<ListedItem>? liveItems = null;
+				for (int i = cutDimmedItems.Count - 1; i >= 0; i--)
+				{
+					if (cutDimmedItems[i].TryGetTarget(out var target) && Volatile.Read(ref target.isCutDimmed))
+					{
+						liveItems ??= [];
+						liveItems.Add(target);
+					}
+					else
+					{
+						cutDimmedItems.RemoveAt(i);
+					}
+				}
+
+				Volatile.Write(ref hasCutDimmedItems, cutDimmedItems.Count > 0);
+				return liveItems;
+			}
+		}
+
+		private void MarkCutDimmed()
+		{
+			lock (cutDimmedItemsLock)
+			{
+				if (isCutDimmed)
+					return;
+
+				Volatile.Write(ref isCutDimmed, true);
+				cutDimmedItems.Add(new WeakReference<ListedItem>(this));
+				Volatile.Write(ref hasCutDimmedItems, true);
+			}
+		}
+
+		private void UnmarkCutDimmed()
+		{
+			if (!Volatile.Read(ref isCutDimmed))
+				return;
+
+			lock (cutDimmedItemsLock)
+			{
+				if (!isCutDimmed)
+					return;
+
+				Volatile.Write(ref isCutDimmed, false);
+				for (int i = cutDimmedItems.Count - 1; i >= 0; i--)
+				{
+					if (!cutDimmedItems[i].TryGetTarget(out var target) || ReferenceEquals(target, this))
+						cutDimmedItems.RemoveAt(i);
+				}
+
+				Volatile.Write(ref hasCutDimmedItems, cutDimmedItems.Count > 0);
+			}
 		}
 
 		private bool hasTags;
@@ -190,16 +272,16 @@ namespace Files.App.Utils
 			}
 		}
 
+		public bool HasIconOverlay => iconOverlay is not null;
+
 		private BitmapImage? iconOverlay;
 		public BitmapImage? IconOverlay
 		{
 			get => iconOverlay;
 			set
 			{
-				if (value is not null)
-				{
-					SetProperty(ref iconOverlay, value);
-				}
+				if (value is not null && SetProperty(ref iconOverlay, value))
+					OnPropertyChanged(nameof(HasIconOverlay));
 			}
 		}
 

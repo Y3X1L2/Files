@@ -11,6 +11,14 @@ namespace Files.App.Utils.Storage
 {
 	public static class Win32StorageEnumerator
 	{
+		internal const uint CloudOrReparseAttributeMask =
+			(uint)FileAttributes.ReparsePoint |
+			(uint)FileAttributes.Offline |
+			0x00040000u | // FILE_ATTRIBUTE_RECALL_ON_OPEN
+			0x00080000u | // FILE_ATTRIBUTE_PINNED
+			0x00100000u | // FILE_ATTRIBUTE_UNPINNED
+			0x00400000u;  // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+
 		private static readonly ISizeProvider folderSizeProvider = Ioc.Default.GetRequiredService<ISizeProvider>();
 		private static readonly IStorageCacheService fileListCache = Ioc.Default.GetRequiredService<IStorageCacheService>();
 
@@ -25,7 +33,8 @@ namespace Files.App.Utils.Storage
 			CancellationToken cancellationToken,
 			int countLimit,
 			bool? isGitRepository,
-			Func<List<ListedItem>, Task> intermediateAction
+			Func<List<ListedItem>, Task> intermediateAction,
+			Action<string>? onSpecialAttributePath = null
 		)
 		{
 			var sampler = new IntervalSampler(500);
@@ -50,20 +59,24 @@ namespace Files.App.Utils.Storage
 			{
 				do
 				{
-					var isSystem = ((FileAttributes)findData.dwFileAttributes & FileAttributes.System) == FileAttributes.System;
-					var isHidden = ((FileAttributes)findData.dwFileAttributes & FileAttributes.Hidden) == FileAttributes.Hidden;
+					var attrs = (FileAttributes)findData.dwFileAttributes;
+					var isSystem = (attrs & FileAttributes.System) == FileAttributes.System;
+					var isHidden = (attrs & FileAttributes.Hidden) == FileAttributes.Hidden;
 					var startWithDot = findData.cFileName.StartsWith('.');
 					if ((!isHidden ||
 						(showHiddenItems &&
 							(!isSystem || showProtectedSystemFiles))) &&
 						(!startWithDot || showDotFiles))
 					{
-						if (((FileAttributes)findData.dwFileAttributes & FileAttributes.Directory) != FileAttributes.Directory)
+						if ((attrs & FileAttributes.Directory) != FileAttributes.Directory)
 						{
-							var file = await GetFile(findData, path, isGitRepo, cancellationToken);
+							var file = await GetFileCore(findData, path, isGitRepo, cancellationToken);
 							if (file is not null)
 							{
 								var filePath = file.ItemPath!;
+								if ((findData.dwFileAttributes & CloudOrReparseAttributeMask) != 0)
+									onSpecialAttributePath?.Invoke(filePath);
+
 								tempList.Add(file);
 								++count;
 
@@ -71,14 +84,17 @@ namespace Files.App.Utils.Storage
 									tempList.AddRange(EnumAdsForPath(filePath, file));
 							}
 						}
-						else if (((FileAttributes)findData.dwFileAttributes & FileAttributes.Directory) == FileAttributes.Directory)
+						else
 						{
 							if (findData.cFileName != "." && findData.cFileName != "..")
 							{
-								var folder = await GetFolder(findData, path, isGitRepo, cancellationToken);
+								var folder = await GetFolderCore(findData, path, isGitRepo, cancellationToken);
 								if (folder is not null)
 								{
 									var folderPath = folder.ItemPath!;
+									if ((findData.dwFileAttributes & CloudOrReparseAttributeMask) != 0)
+										onSpecialAttributePath?.Invoke(folderPath);
+
 									tempList.Add(folder);
 									++count;
 
@@ -163,7 +179,17 @@ namespace Files.App.Utils.Storage
 			};
 		}
 
-		public static async Task<ListedItem?> GetFolder(
+		public static Task<ListedItem?> GetFolder(
+			Win32PInvoke.WIN32_FIND_DATA findData,
+			string pathRoot,
+			bool isGitRepo,
+			CancellationToken cancellationToken
+		)
+		{
+			return GetFolderCore(findData, pathRoot, isGitRepo, cancellationToken).AsTask();
+		}
+
+		private static ValueTask<ListedItem?> GetFolderCore(
 			Win32PInvoke.WIN32_FIND_DATA findData,
 			string pathRoot,
 			bool isGitRepo,
@@ -171,28 +197,43 @@ namespace Files.App.Utils.Storage
 		)
 		{
 			if (cancellationToken.IsCancellationRequested)
-				return null;
+				return ValueTask.FromResult<ListedItem?>(null);
 
-			DateTime itemModifiedDate;
-			DateTime itemCreatedDate;
-
-			try
-			{
-				Win32PInvoke.FileTimeToSystemTime(in findData.ftLastWriteTime, out Win32PInvoke.SYSTEMTIME systemModifiedTimeOutput);
-				itemModifiedDate = systemModifiedTimeOutput.ToDateTime();
-
-				Win32PInvoke.FileTimeToSystemTime(in findData.ftCreationTime, out Win32PInvoke.SYSTEMTIME systemCreatedTimeOutput);
-				itemCreatedDate = systemCreatedTimeOutput.ToDateTime();
-			}
-			catch (ArgumentException)
+			if (!TryFileTimeToDateTimeUtc(findData.ftLastWriteTime, out var itemModifiedDate) ||
+				!TryFileTimeToDateTimeUtc(findData.ftCreationTime, out var itemCreatedDate))
 			{
 				// Invalid date means invalid findData, do not add to list
-				return null;
+				return ValueTask.FromResult<ListedItem?>(null);
 			}
 
 			var itemPath = Path.Combine(pathRoot, findData.cFileName);
+			var displayNameTask = fileListCache.GetDisplayName(itemPath, cancellationToken);
+			if (displayNameTask.IsCompletedSuccessfully)
+				return ValueTask.FromResult<ListedItem?>(CreateFolderItem(findData, itemPath, displayNameTask.Result, itemModifiedDate, itemCreatedDate, isGitRepo));
 
-			string itemName = await fileListCache.GetDisplayName(itemPath, cancellationToken);
+			return AwaitAndCreateFolderAsync(displayNameTask, findData, itemPath, itemModifiedDate, itemCreatedDate, isGitRepo);
+		}
+
+		private static async ValueTask<ListedItem?> AwaitAndCreateFolderAsync(
+			ValueTask<string> displayNameTask,
+			Win32PInvoke.WIN32_FIND_DATA findData,
+			string itemPath,
+			DateTime itemModifiedDate,
+			DateTime itemCreatedDate,
+			bool isGitRepo)
+		{
+			var itemName = await displayNameTask;
+			return CreateFolderItem(findData, itemPath, itemName, itemModifiedDate, itemCreatedDate, isGitRepo);
+		}
+
+		private static ListedItem CreateFolderItem(
+			Win32PInvoke.WIN32_FIND_DATA findData,
+			string itemPath,
+			string itemName,
+			DateTime itemModifiedDate,
+			DateTime itemCreatedDate,
+			bool isGitRepo)
+		{
 			if (string.IsNullOrEmpty(itemName))
 			{
 				itemName = findData.cFileName;
@@ -204,11 +245,8 @@ namespace Files.App.Utils.Storage
 					itemName = Win32Helper.GetLocalizedName(itemPath) ?? itemName;
 			}
 
-			bool isHidden = (((FileAttributes)findData.dwFileAttributes & FileAttributes.Hidden) == FileAttributes.Hidden);
-			double opacity = 1;
-
-			if (isHidden)
-				opacity = Constants.UI.DimItemOpacity;
+			bool isHidden = ((FileAttributes)findData.dwFileAttributes & FileAttributes.Hidden) == FileAttributes.Hidden;
+			double opacity = isHidden ? Constants.UI.DimItemOpacity : 1;
 
 			if (isGitRepo)
 			{
@@ -248,34 +286,36 @@ namespace Files.App.Utils.Storage
 			}
 		}
 
-		public static async Task<ListedItem?> GetFile(
+		public static Task<ListedItem?> GetFile(
 			Win32PInvoke.WIN32_FIND_DATA findData,
 			string pathRoot,
 			bool isGitRepo,
 			CancellationToken cancellationToken
 		)
 		{
-			var itemName = findData.cFileName;
-			var itemPath = Path.Combine(pathRoot, itemName);
+			return GetFileCore(findData, pathRoot, isGitRepo, cancellationToken).AsTask();
+		}
 
-			DateTime itemModifiedDate, itemCreatedDate, itemLastAccessDate;
+		private static ValueTask<ListedItem?> GetFileCore(
+			Win32PInvoke.WIN32_FIND_DATA findData,
+			string pathRoot,
+			bool isGitRepo,
+			CancellationToken cancellationToken
+		)
+		{
+			if (cancellationToken.IsCancellationRequested)
+				return ValueTask.FromResult<ListedItem?>(null);
 
-			try
-			{
-				Win32PInvoke.FileTimeToSystemTime(in findData.ftLastWriteTime, out Win32PInvoke.SYSTEMTIME systemModifiedDateOutput);
-				itemModifiedDate = systemModifiedDateOutput.ToDateTime();
-
-				Win32PInvoke.FileTimeToSystemTime(in findData.ftCreationTime, out Win32PInvoke.SYSTEMTIME systemCreatedDateOutput);
-				itemCreatedDate = systemCreatedDateOutput.ToDateTime();
-
-				Win32PInvoke.FileTimeToSystemTime(in findData.ftLastAccessTime, out Win32PInvoke.SYSTEMTIME systemLastAccessOutput);
-				itemLastAccessDate = systemLastAccessOutput.ToDateTime();
-			}
-			catch (ArgumentException)
+			if (!TryFileTimeToDateTimeUtc(findData.ftLastWriteTime, out var itemModifiedDate) ||
+				!TryFileTimeToDateTimeUtc(findData.ftCreationTime, out var itemCreatedDate) ||
+				!TryFileTimeToDateTimeUtc(findData.ftLastAccessTime, out var itemLastAccessDate))
 			{
 				// Invalid date means invalid findData, do not add to list
-				return null;
+				return ValueTask.FromResult<ListedItem?>(null);
 			}
+
+			var itemName = findData.cFileName;
+			var itemPath = Path.Combine(pathRoot, itemName);
 
 			long itemSizeBytes = findData.GetSize();
 			string itemType = fileTypeTextLocalized;
@@ -283,19 +323,14 @@ namespace Files.App.Utils.Storage
 
 			if (itemFileExtension is not null)
 			{
-
 				// Resolve the localized type here (cached by extension) so it's correct from the first paint and sorts right
 				var localizedType = FileTypesHelper.GetLocalizedTypeName(itemFileExtension);
 				itemType = !string.IsNullOrEmpty(localizedType)
 					? localizedType
-					: itemFileExtension!.Trim('.') + " " + itemType;
+					: itemFileExtension.Trim('.') + " " + itemType;
 			}
 
 			bool itemThumbnailImgVis = false;
-
-			if (cancellationToken.IsCancellationRequested)
-				return null;
-
 			bool isHidden = ((FileAttributes)findData.dwFileAttributes & FileAttributes.Hidden) == FileAttributes.Hidden;
 			double opacity = isHidden ? Constants.UI.DimItemOpacity : 1;
 
@@ -308,7 +343,7 @@ namespace Files.App.Utils.Storage
 				var targetPath = Win32Helper.ParseSymLink(itemPath);
 				if (isGitRepo)
 				{
-					return new GitShortcutItem()
+					return ValueTask.FromResult<ListedItem?>(new GitShortcutItem()
 					{
 						PrimaryItemAttribute = StorageItemTypes.File,
 						FileExtension = itemFileExtension,
@@ -326,11 +361,11 @@ namespace Files.App.Utils.Storage
 						FileSizeBytes = itemSizeBytes,
 						TargetPath = targetPath,
 						IsSymLink = true,
-					};
+					});
 				}
 				else
 				{
-					return new ShortcutItem(null)
+					return ValueTask.FromResult<ListedItem?>(new ShortcutItem(null)
 					{
 						PrimaryItemAttribute = StorageItemTypes.File,
 						FileExtension = itemFileExtension,
@@ -348,144 +383,269 @@ namespace Files.App.Utils.Storage
 						FileSizeBytes = itemSizeBytes,
 						TargetPath = targetPath,
 						IsSymLink = true
-					};
+					});
 				}
 			}
-			else if (FileExtensionHelpers.IsShortcutOrUrlFile(itemName))
+			else if (IsShortcutOrUrlExtension(itemFileExtension))
 			{
-				var isUrl = FileExtensionHelpers.IsWebLinkFile(itemName);
-
-				// Listing only needs the data stored in the link file; resolving the target
-				// can block on moved or unreachable targets and is done when the item is opened
-				var shInfo = await FileOperationsHelpers.ParseLinkAsync(itemPath, resolveTarget: false);
-				if (shInfo is null)
-					return null;
-
-				if (isGitRepo)
-				{
-					return new GitShortcutItem()
-					{
-						PrimaryItemAttribute = shInfo.IsFolder ? StorageItemTypes.Folder : StorageItemTypes.File,
-						FileExtension = itemFileExtension,
-						IsHiddenItem = isHidden,
-						Opacity = opacity,
-						FileImage = null,
-						LoadFileIcon = !shInfo.IsFolder && itemThumbnailImgVis,
-						ItemNameRaw = itemName,
-						ItemDateModifiedReal = itemModifiedDate,
-						ItemDateAccessedReal = itemLastAccessDate,
-						ItemDateCreatedReal = itemCreatedDate,
-						ItemType = isUrl ? Strings.ShortcutWebLinkFileType.GetLocalizedResource() : Strings.Shortcut.GetLocalizedResource(),
-						ItemPath = itemPath,
-						FormatSizeFromBytes = true,
-						FileSizeBytes = itemSizeBytes,
-						TargetPath = shInfo.TargetPath,
-						Arguments = shInfo.Arguments,
-						WorkingDirectory = shInfo.WorkingDirectory,
-						RunAsAdmin = shInfo.RunAsAdmin,
-						ShowWindowCommand = shInfo.ShowWindowCommand,
-						IsUrl = isUrl,
-					};
-				}
-				else
-				{
-					return new ShortcutItem(null)
-					{
-						PrimaryItemAttribute = shInfo.IsFolder ? StorageItemTypes.Folder : StorageItemTypes.File,
-						FileExtension = itemFileExtension,
-						IsHiddenItem = isHidden,
-						Opacity = opacity,
-						FileImage = null,
-						LoadFileIcon = !shInfo.IsFolder && itemThumbnailImgVis,
-						ItemNameRaw = itemName,
-						ItemDateModifiedReal = itemModifiedDate,
-						ItemDateAccessedReal = itemLastAccessDate,
-						ItemDateCreatedReal = itemCreatedDate,
-						ItemType = isUrl ? Strings.ShortcutWebLinkFileType.GetLocalizedResource() : Strings.Shortcut.GetLocalizedResource(),
-						ItemPath = itemPath,
-						FormatSizeFromBytes = true,
-						FileSizeBytes = itemSizeBytes,
-						TargetPath = shInfo.TargetPath,
-						Arguments = shInfo.Arguments,
-						WorkingDirectory = shInfo.WorkingDirectory,
-						RunAsAdmin = shInfo.RunAsAdmin,
-						ShowWindowCommand = shInfo.ShowWindowCommand,
-						IsUrl = isUrl,
-					};
-				}
+				return CreateShortcutFileAsync(
+					itemName,
+					itemPath,
+					itemFileExtension!,
+					isHidden,
+					opacity,
+					itemModifiedDate,
+					itemLastAccessDate,
+					itemCreatedDate,
+					itemSizeBytes,
+					isGitRepo);
 			}
-			else if (App.LibraryManager.TryGetLibrary(itemPath, out var library))
+			else if (itemFileExtension is not null &&
+				itemFileExtension.Equals(ShellLibraryItem.EXTENSION, StringComparison.OrdinalIgnoreCase) &&
+				App.LibraryManager.TryGetLibrary(itemPath, out var library))
 			{
-				return new LibraryItem(library)
+				return ValueTask.FromResult<ListedItem?>(new LibraryItem(library)
 				{
 					Opacity = opacity,
 					ItemDateModifiedReal = itemModifiedDate,
 					ItemDateCreatedReal = itemCreatedDate,
+				});
+			}
+			else if (IsBrowsableZipExtension(itemFileExtension) && ZipStorageFolder.IsZipPath(itemPath))
+			{
+				return CreateZipOrRegularFileAsync(
+					itemName,
+					itemPath,
+					itemFileExtension,
+					itemType,
+					isHidden,
+					opacity,
+					itemModifiedDate,
+					itemLastAccessDate,
+					itemCreatedDate,
+					itemSizeBytes,
+					isGitRepo);
+			}
+
+			return ValueTask.FromResult<ListedItem?>(CreateRegularFileItem(
+				itemName,
+				itemPath,
+				itemFileExtension,
+				itemType,
+				isHidden,
+				opacity,
+				itemModifiedDate,
+				itemLastAccessDate,
+				itemCreatedDate,
+				itemSizeBytes,
+				isGitRepo));
+		}
+
+		private static async ValueTask<ListedItem?> CreateShortcutFileAsync(
+			string itemName,
+			string itemPath,
+			string itemFileExtension,
+			bool isHidden,
+			double opacity,
+			DateTime itemModifiedDate,
+			DateTime itemLastAccessDate,
+			DateTime itemCreatedDate,
+			long itemSizeBytes,
+			bool isGitRepo)
+		{
+			var isUrl = itemFileExtension.Equals(".url", StringComparison.OrdinalIgnoreCase);
+
+			// Listing only needs the data stored in the link file; resolving the target
+			// can block on moved or unreachable targets and is done when the item is opened
+			var shInfo = await FileOperationsHelpers.ParseLinkAsync(itemPath, resolveTarget: false);
+			if (shInfo is null)
+				return null;
+
+			if (isGitRepo)
+			{
+				return new GitShortcutItem()
+				{
+					PrimaryItemAttribute = shInfo.IsFolder ? StorageItemTypes.Folder : StorageItemTypes.File,
+					FileExtension = itemFileExtension,
+					IsHiddenItem = isHidden,
+					Opacity = opacity,
+					FileImage = null,
+					LoadFileIcon = false,
+					ItemNameRaw = itemName,
+					ItemDateModifiedReal = itemModifiedDate,
+					ItemDateAccessedReal = itemLastAccessDate,
+					ItemDateCreatedReal = itemCreatedDate,
+					ItemType = isUrl ? Strings.ShortcutWebLinkFileType.GetLocalizedResource() : Strings.Shortcut.GetLocalizedResource(),
+					ItemPath = itemPath,
+					FormatSizeFromBytes = true,
+					FileSizeBytes = itemSizeBytes,
+					TargetPath = shInfo.TargetPath,
+					Arguments = shInfo.Arguments,
+					WorkingDirectory = shInfo.WorkingDirectory,
+					RunAsAdmin = shInfo.RunAsAdmin,
+					ShowWindowCommand = shInfo.ShowWindowCommand,
+					IsUrl = isUrl,
 				};
 			}
 			else
 			{
-				if (ZipStorageFolder.IsZipPath(itemPath) && await ZipStorageFolder.CheckDefaultZipApp(itemPath))
+				return new ShortcutItem(null)
 				{
-					return new ZipItem(null)
-					{
-						PrimaryItemAttribute = StorageItemTypes.Folder, // Treat zip files as folders
-						FileExtension = itemFileExtension,
-						FileImage = null,
-						LoadFileIcon = itemThumbnailImgVis,
-						ItemNameRaw = itemName,
-						IsHiddenItem = isHidden,
-						Opacity = opacity,
-						ItemDateModifiedReal = itemModifiedDate,
-						ItemDateAccessedReal = itemLastAccessDate,
-						ItemDateCreatedReal = itemCreatedDate,
-						ItemType = itemType,
-						ItemPath = itemPath,
-						FormatSizeFromBytes = true,
-						FileSizeBytes = itemSizeBytes
-					};
-				}
-				else if (isGitRepo)
-				{
-					return new GitItem()
-					{
-						PrimaryItemAttribute = StorageItemTypes.File,
-						FileExtension = itemFileExtension,
-						FileImage = null,
-						LoadFileIcon = itemThumbnailImgVis,
-						ItemNameRaw = itemName,
-						IsHiddenItem = isHidden,
-						Opacity = opacity,
-						ItemDateModifiedReal = itemModifiedDate,
-						ItemDateAccessedReal = itemLastAccessDate,
-						ItemDateCreatedReal = itemCreatedDate,
-						ItemType = itemType,
-						ItemPath = itemPath,
-						FormatSizeFromBytes = true,
-						FileSizeBytes = itemSizeBytes
-					};
-				}
-				else
-				{
-					return new ListedItem(null)
-					{
-						PrimaryItemAttribute = StorageItemTypes.File,
-						FileExtension = itemFileExtension,
-						FileImage = null,
-						LoadFileIcon = itemThumbnailImgVis,
-						ItemNameRaw = itemName,
-						IsHiddenItem = isHidden,
-						Opacity = opacity,
-						ItemDateModifiedReal = itemModifiedDate,
-						ItemDateAccessedReal = itemLastAccessDate,
-						ItemDateCreatedReal = itemCreatedDate,
-						ItemType = itemType,
-						ItemPath = itemPath,
-						FormatSizeFromBytes = true,
-						FileSizeBytes = itemSizeBytes
-					};
-				}
+					PrimaryItemAttribute = shInfo.IsFolder ? StorageItemTypes.Folder : StorageItemTypes.File,
+					FileExtension = itemFileExtension,
+					IsHiddenItem = isHidden,
+					Opacity = opacity,
+					FileImage = null,
+					LoadFileIcon = false,
+					ItemNameRaw = itemName,
+					ItemDateModifiedReal = itemModifiedDate,
+					ItemDateAccessedReal = itemLastAccessDate,
+					ItemDateCreatedReal = itemCreatedDate,
+					ItemType = isUrl ? Strings.ShortcutWebLinkFileType.GetLocalizedResource() : Strings.Shortcut.GetLocalizedResource(),
+					ItemPath = itemPath,
+					FormatSizeFromBytes = true,
+					FileSizeBytes = itemSizeBytes,
+					TargetPath = shInfo.TargetPath,
+					Arguments = shInfo.Arguments,
+					WorkingDirectory = shInfo.WorkingDirectory,
+					RunAsAdmin = shInfo.RunAsAdmin,
+					ShowWindowCommand = shInfo.ShowWindowCommand,
+					IsUrl = isUrl,
+				};
 			}
 		}
+
+		private static async ValueTask<ListedItem?> CreateZipOrRegularFileAsync(
+			string itemName,
+			string itemPath,
+			string? itemFileExtension,
+			string itemType,
+			bool isHidden,
+			double opacity,
+			DateTime itemModifiedDate,
+			DateTime itemLastAccessDate,
+			DateTime itemCreatedDate,
+			long itemSizeBytes,
+			bool isGitRepo)
+		{
+			if (await ZipStorageFolder.CheckDefaultZipApp(itemPath))
+			{
+				return new ZipItem(null)
+				{
+					PrimaryItemAttribute = StorageItemTypes.Folder, // Treat zip files as folders
+					FileExtension = itemFileExtension,
+					FileImage = null,
+					LoadFileIcon = false,
+					ItemNameRaw = itemName,
+					IsHiddenItem = isHidden,
+					Opacity = opacity,
+					ItemDateModifiedReal = itemModifiedDate,
+					ItemDateAccessedReal = itemLastAccessDate,
+					ItemDateCreatedReal = itemCreatedDate,
+					ItemType = itemType,
+					ItemPath = itemPath,
+					FormatSizeFromBytes = true,
+					FileSizeBytes = itemSizeBytes
+				};
+			}
+
+			return CreateRegularFileItem(
+				itemName,
+				itemPath,
+				itemFileExtension,
+				itemType,
+				isHidden,
+				opacity,
+				itemModifiedDate,
+				itemLastAccessDate,
+				itemCreatedDate,
+				itemSizeBytes,
+				isGitRepo);
+		}
+
+		private static ListedItem CreateRegularFileItem(
+			string itemName,
+			string itemPath,
+			string? itemFileExtension,
+			string itemType,
+			bool isHidden,
+			double opacity,
+			DateTime itemModifiedDate,
+			DateTime itemLastAccessDate,
+			DateTime itemCreatedDate,
+			long itemSizeBytes,
+			bool isGitRepo)
+		{
+			if (isGitRepo)
+			{
+				return new GitItem()
+				{
+					PrimaryItemAttribute = StorageItemTypes.File,
+					FileExtension = itemFileExtension,
+					FileImage = null,
+					LoadFileIcon = false,
+					ItemNameRaw = itemName,
+					IsHiddenItem = isHidden,
+					Opacity = opacity,
+					ItemDateModifiedReal = itemModifiedDate,
+					ItemDateAccessedReal = itemLastAccessDate,
+					ItemDateCreatedReal = itemCreatedDate,
+					ItemType = itemType,
+					ItemPath = itemPath,
+					FormatSizeFromBytes = true,
+					FileSizeBytes = itemSizeBytes
+				};
+			}
+			else
+			{
+				return new ListedItem(null)
+				{
+					PrimaryItemAttribute = StorageItemTypes.File,
+					FileExtension = itemFileExtension,
+					FileImage = null,
+					LoadFileIcon = false,
+					ItemNameRaw = itemName,
+					IsHiddenItem = isHidden,
+					Opacity = opacity,
+					ItemDateModifiedReal = itemModifiedDate,
+					ItemDateAccessedReal = itemLastAccessDate,
+					ItemDateCreatedReal = itemCreatedDate,
+					ItemType = itemType,
+					ItemPath = itemPath,
+					FormatSizeFromBytes = true,
+					FileSizeBytes = itemSizeBytes
+				};
+			}
+		}
+
+		private static bool TryFileTimeToDateTimeUtc(System.Runtime.InteropServices.ComTypes.FILETIME fileTime, out DateTime result)
+		{
+			long ticks = ((long)(uint)fileTime.dwHighDateTime << 32) | (uint)fileTime.dwLowDateTime;
+			// DateTime.MaxValue in FILETIME ticks is 2,650,467,743,999,999,999
+			if ((ulong)ticks > 2650467743999999999UL)
+			{
+				result = default;
+				return false;
+			}
+
+			result = DateTime.FromFileTimeUtc(ticks);
+			return true;
+		}
+
+		private static bool IsShortcutOrUrlExtension(string? extension)
+			=> extension is not null &&
+				(extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) ||
+				extension.Equals(".url", StringComparison.OrdinalIgnoreCase));
+
+		private static bool IsBrowsableZipExtension(string? extension)
+			=> extension is not null &&
+				(extension.Equals(".zip", StringComparison.OrdinalIgnoreCase) ||
+				extension.Equals(".7z", StringComparison.OrdinalIgnoreCase) ||
+				extension.Equals(".rar", StringComparison.OrdinalIgnoreCase) ||
+				extension.Equals(".tar", StringComparison.OrdinalIgnoreCase) ||
+				extension.Equals(".gz", StringComparison.OrdinalIgnoreCase) ||
+				extension.Equals(".lzh", StringComparison.OrdinalIgnoreCase) ||
+				extension.Equals(".mrpack", StringComparison.OrdinalIgnoreCase) ||
+				extension.Equals(".jar", StringComparison.OrdinalIgnoreCase));
 	}
 }

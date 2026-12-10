@@ -44,6 +44,9 @@ namespace Files.App.Views.Layouts
 		protected readonly IWindowContext WindowContext = Ioc.Default.GetRequiredService<IWindowContext>();
 		protected readonly IStorageTrashBinService StorageTrashBinService = Ioc.Default.GetRequiredService<IStorageTrashBinService>();
 
+		public static IFoldersSettingsService FolderDisplaySettings { get; } =
+			Ioc.Default.GetRequiredService<IUserSettingsService>().FoldersSettingsService;
+
 		// ViewModels
 
 		public SelectedItemsPropertiesViewModel SelectedItemsPropertiesViewModel { get; }
@@ -432,14 +435,58 @@ namespace Files.App.Views.Layouts
 
 		public virtual void ResetItemOpacity()
 		{
+			var cutItems = ListedItem.SnapshotCutDimmedItems();
+			if (cutItems is null)
+				return;
+
+			var workingDir = ParentShellPageInstance?.ShellViewModel?.WorkingDirectory;
+			var isNormalLocalFolder = InstanceViewModel is
+			{
+				IsPageTypeSearchResults: false,
+				IsPageTypeLibrary: false,
+				IsPageTypeRecycleBin: false,
+				IsPageTypeFtp: false,
+				IsPageTypeMtpDevice: false,
+				IsPageTypeZipFolder: false,
+			};
+
+			if (isNormalLocalFolder && !string.IsNullOrEmpty(workingDir))
+			{
+				var normalizedWorkingDir = workingDir.TrimPath();
+				var anyInWorkingDir = false;
+				foreach (var cutItem in cutItems)
+				{
+					var parentDir = Path.GetDirectoryName(cutItem.ItemPath)?.TrimPath();
+					if (string.Equals(parentDir, normalizedWorkingDir, StringComparison.OrdinalIgnoreCase))
+					{
+						anyInWorkingDir = true;
+						break;
+					}
+				}
+
+				if (!anyInWorkingDir)
+					return;
+			}
+
 			var items = GetAllItems();
 			if (items is null)
 				return;
 
+			var singleCutItem = cutItems.Count == 1 ? cutItems[0] : null;
+			var cutSet = singleCutItem is null ? new HashSet<ListedItem>(cutItems, ReferenceEqualityComparer.Instance) : null;
+			var remaining = cutItems.Count;
+
 			foreach (var item in items)
 			{
-				if (item is not null)
-					item.Opacity = item.IsHiddenItem ? Constants.UI.DimItemOpacity : 1.0d;
+				if (item is null)
+					continue;
+
+				if (singleCutItem is not null ? ReferenceEquals(item, singleCutItem) : cutSet!.Contains(item))
+				{
+					item.ResetCutOpacity();
+					if (--remaining == 0)
+						break;
+				}
 			}
 		}
 
@@ -644,6 +691,12 @@ namespace Files.App.Views.Layouts
 			else
 				parentShellPage.ToolbarViewModel.CanGoForward = false;
 			return true;
+		}
+
+		internal virtual Task NavigateToDirectoryInPlaceAsync(NavigationArguments args, bool isParentNavigation = false)
+		{
+			args.FocusOnNavigation = true;
+			return LoadFolderInPlaceAsync(args);
 		}
 
 		protected async Task LoadFolderInPlaceAsync(NavigationArguments args)
@@ -1327,7 +1380,8 @@ namespace Files.App.Views.Layouts
 				if (item.IsRealChanges)
 				{
 					item.UpdateReal();
-					UpdateItemToolTip(container, item.ItemTooltipText);
+					if (ToolTipService.GetToolTip(container) is not null)
+						UpdateItemToolTip(container, item.ItemTooltipText);
 				}
 				return;
 			}
@@ -1400,7 +1454,6 @@ namespace Files.App.Views.Layouts
 
 		private void RefreshContainer(SelectorItem container, bool inRecycleQueue)
 		{
-			container.Loaded -= FileListItem_Loaded;
 			container.PointerPressed -= FileListItem_PointerPressed;
 			container.PointerEntered -= FileListItem_PointerEntered;
 			container.PointerExited -= FileListItem_PointerExited;
@@ -1414,7 +1467,6 @@ namespace Files.App.Views.Layouts
 			}
 			else
 			{
-				container.Loaded += FileListItem_Loaded;
 				container.PointerPressed += FileListItem_PointerPressed;
 				container.PointerEntered += FileListItem_PointerEntered;
 				container.PointerExited += FileListItem_PointerExited;
@@ -1428,7 +1480,8 @@ namespace Files.App.Views.Layouts
 		{
 			if (inRecycleQueue)
 			{
-				UpdateItemToolTip(container, null);
+				if (ToolTipService.GetToolTip(container) is not null)
+					UpdateItemToolTip(container, null);
 				if (container.Content is ListedItem recycledItem)
 				{
 					var shellViewModel = ParentShellPageInstance.GetRequiredShellViewModel();
@@ -1440,9 +1493,10 @@ namespace Files.App.Views.Layouts
 
 			if (item is ListedItem listedItem)
 			{
+				if (args.Phase == 0 && ToolTipService.GetToolTip(container) is not null)
+					UpdateItemToolTip(container, null);
 				if (listedItem.IsRealChanges)
 					listedItem.UpdateReal();
-				UpdateItemToolTip(container, listedItem.ItemTooltipText);
 				InitializeDrag(container, listedItem);
 
 				var shellViewModel = ParentShellPageInstance.GetRequiredShellViewModel();
@@ -1481,15 +1535,8 @@ namespace Files.App.Views.Layouts
 				return;
 
 			ToolTipService.SetToolTip(target, tooltipText);
-			target.SetValue(ToolTipService.PlacementProperty, PlacementMode.Mouse);
-		}
-
-		[DynamicWindowsRuntimeCast(typeof(SelectorItem))]
-		private void FileListItem_Loaded(object sender, RoutedEventArgs e)
-		{
-			// Set the initial tooltip before hover starts so WinUI doesn't miss the first dwell.
-			if (sender is SelectorItem container && container.Content is ListedItem listedItem)
-				UpdateItemToolTip(container, listedItem.ItemTooltipText);
+			if (tooltipText is not null)
+				target.SetValue(ToolTipService.PlacementProperty, PlacementMode.Mouse);
 		}
 
 		[DynamicWindowsRuntimeCast(typeof(SelectorItem))]
@@ -1747,10 +1794,8 @@ namespace Files.App.Views.Layouts
 
 			foreach (ListedItem listedItem in items)
 			{
-				if (listedItem.IsHiddenItem)
-					listedItem.Opacity = Constants.UI.DimItemOpacity;
-				else
-					listedItem.Opacity = 1;
+				if (listedItem is not null)
+					listedItem.ResetCutOpacity();
 			}
 		}
 

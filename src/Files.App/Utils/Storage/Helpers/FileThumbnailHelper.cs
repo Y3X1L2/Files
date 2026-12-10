@@ -15,7 +15,7 @@ namespace Files.App.Utils.Storage
 		/// <summary>
 		/// Returns icon or thumbnail for given file or folder
 		/// </summary>
-		public static async Task<byte[]?> GetIconAsync(string? path, uint requestedSize, bool isFolder, IconOptions iconOptions)
+		public static Task<byte[]?> GetIconAsync(string? path, uint requestedSize, bool isFolder, IconOptions iconOptions)
 		{
 			var scaledSize = requestedSize * App.AppModel.AppWindowDPI;
 
@@ -23,33 +23,53 @@ namespace Files.App.Utils.Storage
 			// Callers can opt out (sidebar) because snapping a small icon up makes the shell return a folder-style variant.
 			var size = iconOptions.HasFlag(IconOptions.SkipSizeSnapping)
 				? Math.Max(1u, (uint)Math.Round(scaledSize))
-				: _standardSizes.FirstOrDefault(s => s >= scaledSize, _standardSizes[^1]);
+				: SnapToStandardSize(scaledSize);
 
-			if (!isFolder && !iconOptions.HasFlag(IconOptions.ReturnIconOnly) && !iconOptions.HasFlag(IconOptions.ReturnOnlyIfCached))
+			if (!isFolder && !iconOptions.HasFlag(IconOptions.ReturnIconOnly) && !iconOptions.HasFlag(IconOptions.ReturnOnlyIfCached) && path is not null)
 			{
 				var extension = Path.GetExtension(path);
 
-				//Restrict to only %windir%\fonts
-				if (FileExtensionHelpers.IsFontFile(extension) && path is not null && PathHelpers.IsInSystemFontsFolder(path))
-				{
-					var winrtThumbnail = await FontFileHelper.GetWinRTThumbnailAsync(path, (uint)size);
-					if (winrtThumbnail is not null)
-						return winrtThumbnail;
-
-					if (!string.Equals(extension, ".fon", StringComparison.OrdinalIgnoreCase))
-					{
-						var fontThumbnail = await STATask.Run(() => FontFileHelper.GenerateFontThumbnail(path, (int)size), App.Logger);
-						if (fontThumbnail is not null)
-							return fontThumbnail;
-					}
-				}
+				// Restrict to only %windir%\fonts
+				if (FileExtensionHelpers.IsFontFile(extension) && PathHelpers.IsInSystemFontsFolder(path))
+					return GetFontIconAsync(path, extension, size, iconOptions);
 			}
 
 			var resolvedPath = path is not null && path.StartsWith(@"\\?\", StringComparison.Ordinal)
 				? MtpHelpers.ResolveMtpShellPath(path) ?? path
 				: path;
 
-			return await STATask.RunPooled(() => Win32Helper.GetIcon(resolvedPath, (int)size, isFolder, iconOptions), App.Logger);
+			return STATask.RunPooled(() => Win32Helper.GetIcon(resolvedPath, (int)size, isFolder, iconOptions), App.Logger);
+		}
+
+		private static uint SnapToStandardSize(double scaledSize)
+		{
+			foreach (uint standardSize in _standardSizes)
+			{
+				if (standardSize >= scaledSize)
+					return standardSize;
+			}
+
+			return _standardSizes[^1];
+		}
+
+		private static async Task<byte[]?> GetFontIconAsync(string path, string extension, uint size, IconOptions iconOptions)
+		{
+			var winrtThumbnail = await FontFileHelper.GetWinRTThumbnailAsync(path, size);
+			if (winrtThumbnail is not null)
+				return winrtThumbnail;
+
+			if (!string.Equals(extension, ".fon", StringComparison.OrdinalIgnoreCase))
+			{
+				var fontThumbnail = await STATask.Run(() => FontFileHelper.GenerateFontThumbnail(path, (int)size), App.Logger);
+				if (fontThumbnail is not null)
+					return fontThumbnail;
+			}
+
+			var resolvedPath = path.StartsWith(@"\\?\", StringComparison.Ordinal)
+				? MtpHelpers.ResolveMtpShellPath(path) ?? path
+				: path;
+
+			return await STATask.RunPooled(() => Win32Helper.GetIcon(resolvedPath, (int)size, false, iconOptions), App.Logger);
 		}
 
 		/// <summary>
@@ -58,18 +78,17 @@ namespace Files.App.Utils.Storage
 		/// <param name="path"></param>
 		/// <param name="isFolder"></param>
 		/// <returns></returns>
-		public static async Task<byte[]?> GetIconOverlayAsync(string? path, uint requestedSize, bool isFolder)
+		public static Task<byte[]?> GetIconOverlayAsync(string? path, uint requestedSize, bool isFolder)
 		{
 			// Overlays render at 32px in thumbnail layouts and 16px in details/columns; scale by DPI so the badge isn't upscaled at fractional scaling
 			var overlaySize = (requestedSize >= 48 ? 32u : 16u) * App.AppModel.AppWindowDPI;
-			return await STATask.RunPooled(() => Win32Helper.GetIconOverlay(path, (int)overlaySize, isFolder), App.Logger);
+			return STATask.RunPooled(() => Win32Helper.GetIconOverlay(path, (int)overlaySize, isFolder), App.Logger);
 		}
 
 		[Obsolete]
-		public static async Task<byte[]?> LoadIconFromPathAsync(string filePath, uint thumbnailSize, ThumbnailMode thumbnailMode, ThumbnailOptions thumbnailOptions, bool isFolder = false)
+		public static Task<byte[]?> LoadIconFromPathAsync(string filePath, uint thumbnailSize, ThumbnailMode thumbnailMode, ThumbnailOptions thumbnailOptions, bool isFolder = false)
 		{
-			var result = await GetIconAsync(filePath, thumbnailSize, isFolder, IconOptions.None);
-			return result;
+			return GetIconAsync(filePath, thumbnailSize, isFolder, IconOptions.None);
 		}
 	}
 }

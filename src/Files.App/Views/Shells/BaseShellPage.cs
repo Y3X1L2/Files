@@ -487,6 +487,67 @@ namespace Files.App.Views.Shells
 				cts?.Cancel();
 				var request = new CancellationTokenSource();
 				cts = request;
+				var wasSingleItemOverride = ToolbarViewModel.IsSingleItemOverride;
+				ToolbarViewModel.IsSingleItemOverride = false;
+				var pathComponents = ToolbarViewModel.PathComponents;
+				var isLocalPath = newWorkingDir.Length > 2 && newWorkingDir[1] == ':' &&
+					SystemIO.Path.IsPathFullyQualified(newWorkingDir) && !ZipStorageFolder.IsZipPath(newWorkingDir);
+				if (isLocalPath && !wasSingleItemOverride && pathComponents.Count >= 1)
+				{
+					var trimmedNewDir = newWorkingDir.TrimPath();
+					if (!string.IsNullOrEmpty(trimmedNewDir))
+					{
+						// Fast path: navigated to any already-resolved ancestor in the breadcrumb bar.
+						for (int i = pathComponents.Count - 2; i >= 0; i--)
+						{
+							if (string.Equals(pathComponents[i].Path.TrimPath(), trimmedNewDir, StringComparison.OrdinalIgnoreCase))
+							{
+								try
+								{
+									for (int removeIndex = pathComponents.Count - 1; removeIndex > i; removeIndex--)
+										pathComponents.RemoveAt(removeIndex);
+								}
+								catch (NullReferenceException)
+								{
+									// The native repeater may already have detached while closing the window.
+								}
+								return;
+							}
+						}
+
+						// Fast path: navigated to a direct child of the current breadcrumb tail.
+						var lastPath = pathComponents[^1].Path.TrimPath();
+						if (!string.IsNullOrEmpty(lastPath) &&
+							trimmedNewDir.Length > lastPath.Length + 1 &&
+							trimmedNewDir.StartsWith(lastPath, StringComparison.OrdinalIgnoreCase) &&
+							(trimmedNewDir[lastPath.Length] == SystemIO.Path.DirectorySeparatorChar ||
+							trimmedNewDir[lastPath.Length] == SystemIO.Path.AltDirectorySeparatorChar))
+						{
+							var childNameSpan = trimmedNewDir.AsSpan(lastPath.Length + 1);
+							if (childNameSpan.IndexOfAny('\\', '/', '?') < 0)
+							{
+								var childItem = await StorageFileExtensions.ResolveLocalFolderPathItemAsync(trimmedNewDir, childNameSpan.ToString());
+								if (request.IsCancellationRequested)
+									return;
+
+								try
+								{
+									if (pathComponents.Count > 0 &&
+										string.Equals(pathComponents[^1].Path.TrimPath(), lastPath, StringComparison.OrdinalIgnoreCase))
+									{
+										pathComponents.Add(childItem);
+										return;
+									}
+								}
+								catch (NullReferenceException)
+								{
+									return;
+								}
+							}
+						}
+					}
+				}
+
 				var components = await StorageFileExtensions.GetDirectoryPathComponentsWithDisplayNameAsync(newWorkingDir);
 
 				if (request.IsCancellationRequested)
@@ -856,11 +917,13 @@ namespace Files.App.Views.Shells
 			return contentDialog;
 		}
 
-		private void HandleBackForwardRequest(PageStackEntry pageContent)
+		protected Type? HandleBackForwardRequest(PageStackEntry pageContent)
 		{
 			var incomingPageNavPath = pageContent.Parameter as NavigationArguments;
 			if (incomingPageNavPath is not null)
 				incomingPageNavPath.IsLayoutSwitch = false;
+
+			Type? resolvedLayoutType = null;
 
 			// Update layout type
 			if (pageContent.SourcePageType != typeof(HomePage))
@@ -870,10 +933,12 @@ namespace Files.App.Views.Shells
 				var path = navigationArguments.IsSearchResultPage
 					? navigationArguments.SearchPathParam
 					: navigationArguments.NavPathParam;
-				InstanceViewModel.FolderSettings.GetLayoutType(path);
+				resolvedLayoutType = InstanceViewModel.FolderSettings.GetLayoutType(path);
 			}
 
 			SelectSidebarItemFromPath(pageContent.SourcePageType);
+
+			return resolvedLayoutType;
 		}
 
 		public abstract void Up_Click();

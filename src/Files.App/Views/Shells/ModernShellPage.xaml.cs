@@ -105,12 +105,12 @@ namespace Files.App.Views.Shells
 
 		protected override void ShellPage_NavigationRequested(object sender, PathNavigationEventArgs e)
 		{
-			ItemDisplayFrame.Navigate(InstanceViewModel.FolderSettings.GetLayoutType(e.ItemPath), new NavigationArguments()
+			var pageType = InstanceViewModel.FolderSettings.GetLayoutType(e.ItemPath);
+			NavigateDirectory(pageType, new NavigationArguments()
 			{
 				NavPathParam = e.ItemPath,
 				AssociatedTabInstance = this
-			},
-			new SuppressNavigationTransitionInfo());
+			}, isParentNavigation: IsParentOf(e.ItemPath, _frameNavigationArguments?.NavPathParam));
 		}
 
 		protected override void OnNavigationParamsChanged()
@@ -215,7 +215,7 @@ namespace Files.App.Views.Shells
 			if (!ItemDisplayFrame.CanGoBack)
 				return;
 
-			base.Back_Click();
+			NavigateHistory(isBack: true);
 		}
 
 		public override void Forward_Click()
@@ -224,7 +224,53 @@ namespace Files.App.Views.Shells
 			if (!ItemDisplayFrame.CanGoForward)
 				return;
 
-			base.Forward_Click();
+			NavigateHistory(isBack: false);
+		}
+
+		private void NavigateHistory(bool isBack)
+		{
+			var sourceStack = isBack ? ItemDisplayFrame.BackStack : ItemDisplayFrame.ForwardStack;
+			if (sourceStack.Count == 0)
+				return;
+
+			var entry = sourceStack[^1];
+			var resolvedLayoutType = HandleBackForwardRequest(entry);
+
+			if (resolvedLayoutType == entry.SourcePageType &&
+				TryGetInPlaceLayoutPage(entry.SourcePageType, out var layoutPage) &&
+				_frameNavigationArguments is { IsSearchResultPage: false, NavPathParam: { } previousPath } current &&
+				entry.Parameter is NavigationArguments { IsSearchResultPage: false, NavPathParam: { } targetPath } targetArgs &&
+				ReferenceEquals(targetArgs.AssociatedTabInstance, this) &&
+				IsInPlaceEligiblePath(previousPath) &&
+				IsInPlaceEligiblePath(targetPath))
+			{
+				var targetStack = isBack ? ItemDisplayFrame.ForwardStack : ItemDisplayFrame.BackStack;
+				sourceStack.RemoveAt(sourceStack.Count - 1);
+				targetStack.Add(new PageStackEntry(entry.SourcePageType, current.Copy(), new SuppressNavigationTransitionInfo()));
+
+				var navigationArgs = ReferenceEquals(targetArgs, current) ? targetArgs.Copy() : targetArgs;
+				navigationArgs.IsLayoutSwitch = false;
+				current.NavPathParam = targetPath;
+				current.SelectItems = navigationArgs.SelectItems;
+				current.IsLayoutSwitch = false;
+
+				_ = layoutPage.NavigateToDirectoryInPlaceAsync(navigationArgs, isParentNavigation: IsParentOf(targetPath, previousPath));
+				UpdateNavigationState(navigationArgs);
+				ToolbarViewModel.CanGoBack = ItemDisplayFrame.CanGoBack;
+				ToolbarViewModel.CanGoForward = ItemDisplayFrame.CanGoForward;
+				return;
+			}
+
+			if (isBack)
+			{
+				if (ItemDisplayFrame.CanGoBack)
+					ItemDisplayFrame.GoBack();
+			}
+			else
+			{
+				if (ItemDisplayFrame.CanGoForward)
+					ItemDisplayFrame.GoForward();
+			}
 		}
 
 		public override void Up_Click()
@@ -266,7 +312,7 @@ namespace Files.App.Views.Shells
 				{
 					NavPathParam = parentDirectoryOfPath,
 					AssociatedTabInstance = this,
-				});
+				}, isParentNavigation: true);
 			}
 		}
 
@@ -360,33 +406,72 @@ namespace Files.App.Views.Shells
 			ToolbarViewModel.PathControlDisplayText = shellViewModel.WorkingDirectory;
 		}
 
-		private void NavigateDirectory(Type? pageType, NavigationArguments args)
+		private void NavigateDirectory(Type? pageType, NavigationArguments args, bool isParentNavigation = false)
 		{
-			if (pageType == typeof(DetailsLayoutPage) &&
-				ItemDisplayFrame.Content is DetailsLayoutPage { IsLoaded: true } details &&
-				ReferenceEquals(ContentPage, details) && ItemDisplayFrame.IsNavigationStackEnabled &&
+			if (TryGetInPlaceLayoutPage(pageType, out var layoutPage) &&
 				_frameNavigationArguments is { IsSearchResultPage: false, NavPathParam: { } previousPath } current &&
 				args is { IsSearchResultPage: false, IsLayoutSwitch: false, NavPathParam: { } path } &&
 				ReferenceEquals(args.AssociatedTabInstance, this) &&
-				path.Length > 2 && path[1] == ':' && Path.IsPathFullyQualified(path) &&
-				previousPath.Length > 2 && previousPath[1] == ':' &&
-				Path.GetPathRoot(previousPath)?.Equals(Path.GetPathRoot(path), StringComparison.OrdinalIgnoreCase) == true &&
-				!ZipStorageFolder.IsZipPath(previousPath) && !ZipStorageFolder.IsZipPath(path) &&
-				!LibraryManager.IsLibraryPath(previousPath) && !LibraryManager.IsLibraryPath(path))
+				IsInPlaceEligiblePath(previousPath) &&
+				IsInPlaceEligiblePath(path))
 			{
 				// The Frame keeps the current parameter for its back/forward journal. Record the
 				// previous location before retargeting that parameter while keeping the page mounted.
-				ItemDisplayFrame.BackStack.Add(new PageStackEntry(typeof(DetailsLayoutPage), current.Copy(), new SuppressNavigationTransitionInfo()));
+				ItemDisplayFrame.BackStack.Add(new PageStackEntry(ItemDisplayFrame.CurrentSourcePageType, current.Copy(), new SuppressNavigationTransitionInfo()));
 				ItemDisplayFrame.ForwardStack.Clear();
 				current.NavPathParam = path;
 				current.SelectItems = args.SelectItems;
 				current.IsLayoutSwitch = false;
-				_ = details.NavigateToDirectoryInPlaceAsync(args);
+				_ = layoutPage.NavigateToDirectoryInPlaceAsync(args, isParentNavigation);
 				UpdateNavigationState(args);
+				ToolbarViewModel.CanGoBack = ItemDisplayFrame.CanGoBack;
+				ToolbarViewModel.CanGoForward = ItemDisplayFrame.CanGoForward;
 				return;
 			}
 
 			ItemDisplayFrame.Navigate(pageType, args, new SuppressNavigationTransitionInfo());
+		}
+
+		[DynamicWindowsRuntimeCast(typeof(BaseLayoutPage))]
+		private bool TryGetInPlaceLayoutPage(Type? pageType, out BaseLayoutPage layoutPage)
+		{
+			if ((pageType == typeof(DetailsLayoutPage) || pageType == typeof(GridLayoutPage)) &&
+				pageType == ItemDisplayFrame.CurrentSourcePageType &&
+				ItemDisplayFrame.Content is BaseLayoutPage { IsLoaded: true } page &&
+				(page is DetailsLayoutPage || page is GridLayoutPage) &&
+				ReferenceEquals(ContentPage, page) &&
+				ItemDisplayFrame.IsNavigationStackEnabled)
+			{
+				layoutPage = page;
+				return true;
+			}
+
+			layoutPage = null!;
+			return false;
+		}
+
+		private static bool IsInPlaceEligiblePath(string? path)
+		{
+			return path is { Length: > 2 } &&
+				path[1] == ':' &&
+				Path.IsPathFullyQualified(path) &&
+				!ZipStorageFolder.IsZipPath(path) &&
+				!LibraryManager.IsLibraryPath(path);
+		}
+
+		private static bool IsParentOf(string? candidateAncestor, string? path)
+		{
+			var ancestor = candidateAncestor.TrimPath();
+			var descendant = path.TrimPath();
+			if (string.IsNullOrEmpty(ancestor) || string.IsNullOrEmpty(descendant) ||
+				descendant.Length <= ancestor.Length ||
+				!descendant.StartsWith(ancestor, StringComparison.OrdinalIgnoreCase))
+			{
+				return false;
+			}
+
+			return descendant[ancestor.Length] == Path.DirectorySeparatorChar ||
+				descendant[ancestor.Length] == Path.AltDirectorySeparatorChar;
 		}
 
 		private void FilterTextBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)

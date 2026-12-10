@@ -1,4 +1,4 @@
-﻿// Copyright (c) Files Community
+// Copyright (c) Files Community
 // SPDX-License-Identifier: MPL-2.0
 
 using Microsoft.UI.Xaml.Automation;
@@ -147,12 +147,12 @@ namespace Files.App.Controls
 			if (_lastBreadcrumbBarItem is not null)
 				_lastBreadcrumbBarItem.IsLastItem = false;
 
-			if (e.NewItems is not null &&
-				e.NewItems.Count > 0 &&
-				e.NewItems[e.NewItems.Count - 1] is BreadcrumbBarItem item)
+			_lastBreadcrumbBarItem = null;
+			if (_itemsRepeater is not null && _itemsRepeater.ItemsSourceView.Count > 0 &&
+				TryGetElement(_itemsRepeater.ItemsSourceView.Count - 1, out var item))
 			{
 				_lastBreadcrumbBarItem = item;
-				item.IsLastItem = true;
+				item!.IsLastItem = true;
 			}
 		}
 

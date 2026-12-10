@@ -3154,7 +3154,7 @@
     <value>确定要移动这些文件而不移动其属性吗？</value>
   </data>
   <data name="ShowCheckboxesWhenSelectingItems" xml:space="preserve">
-    <value>选择项目时显示复选框</value>
+    <value>显示项目选择复选框</value>
   </data>
   <data name="EditPathDescription" xml:space="preserve">
     <value>在 OmniBar 中编辑路径</value>

@@ -1,6 +1,7 @@
 // Copyright (c) Files Community
 // Licensed under the MIT License.
 
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.IO;
 using System.Text;
@@ -14,6 +15,9 @@ namespace Files.App.Utils.Storage
 	{
 		private const int SINGLE_DOT_DIRECTORY_LENGTH = 2;
 		private const int DOUBLE_DOT_DIRECTORY_LENGTH = 3;
+		private const int MAX_LOCAL_DISPLAY_NAME_CACHE_SIZE = 512;
+
+		private static readonly ConcurrentDictionary<string, string> _localDisplayNameCache = new(StringComparer.OrdinalIgnoreCase);
 
 		public static readonly ImmutableHashSet<string> _ftpPaths =
 			new HashSet<string>() { "ftp:/", "ftps:/", "ftpes:/" }.ToImmutableHashSet();
@@ -180,6 +184,13 @@ namespace Files.App.Utils.Storage
 		{
 			var pathBoxItems = GetDirectoryPathComponents(value);
 
+			if (IsLocalFilesystemPath(value) && pathBoxItems.Count > 0)
+			{
+				await ResolveLocalPathBoxItemsAsync(pathBoxItems);
+				return pathBoxItems;
+			}
+
+			var chevronToolTipFormat = Strings.BreadcrumbBarChevronButtonToolTip.GetLocalizedResource();
 			foreach (var item in pathBoxItems)
 			{
 				if (item.Path == "Home")
@@ -197,10 +208,150 @@ namespace Files.App.Utils.Storage
 						item.Title = folder.DisplayName;
 				}
 
-				item.ChevronToolTip = string.Format(Strings.BreadcrumbBarChevronButtonToolTip.GetLocalizedResource(), item.Title);
+				item.ChevronToolTip = string.Format(chevronToolTipFormat, item.Title);
 			}
 
 			return pathBoxItems;
+		}
+
+		internal static async Task<PathBoxItem> ResolveLocalFolderPathItemAsync(string folderPath, string folderName)
+		{
+			var normalizedPath = folderPath.Contains('/', StringComparison.Ordinal)
+				? folderPath.Replace('/', '\\')
+				: folderPath;
+			var title = _localDisplayNameCache.TryGetValue(normalizedPath, out var cachedTitle)
+				? cachedTitle
+				: await Task.Run(() => ResolveLocalFolderDisplayNameCore(normalizedPath, folderName));
+
+			return new PathBoxItem()
+			{
+				Title = title,
+				Path = folderPath,
+				ChevronToolTip = string.Format(Strings.BreadcrumbBarChevronButtonToolTip.GetLocalizedResource(), title),
+			};
+		}
+
+		private static bool IsLocalFilesystemPath(string value)
+		{
+			return value.Length >= 3 &&
+				value[1] == ':' &&
+				Path.IsPathFullyQualified(value) &&
+				!ZipStorageFolder.IsZipPath(value);
+		}
+
+		private static async Task ResolveLocalPathBoxItemsAsync(List<PathBoxItem> pathBoxItems)
+		{
+			var chevronToolTipFormat = Strings.BreadcrumbBarChevronButtonToolTip.GetLocalizedResource();
+			var rootItem = pathBoxItems[0];
+			var rootPath = rootItem.Path!;
+
+			if (TryGetDriveDisplayName(rootPath) is { } driveDisplayName)
+			{
+				rootItem.Title = driveDisplayName;
+			}
+			else if (_localDisplayNameCache.TryGetValue(rootPath, out var cachedRootTitle))
+			{
+				rootItem.Title = cachedRootTitle;
+			}
+			else
+			{
+				BaseStorageFolder? folder = await FilesystemTasks.WrapNullable(() => DangerousGetFolderFromPathAsync(rootPath));
+				if (!string.IsNullOrEmpty(folder?.DisplayName))
+				{
+					rootItem.Title = folder.DisplayName;
+					CacheLocalDisplayName(rootPath, folder.DisplayName);
+				}
+			}
+
+			rootItem.ChevronToolTip = string.Format(chevronToolTipFormat, rootItem.Title);
+
+			List<PathBoxItem>? uncachedItems = null;
+			for (int i = 1; i < pathBoxItems.Count; i++)
+			{
+				var item = pathBoxItems[i];
+				var itemPath = item.Path!;
+				var normalizedPath = itemPath.Contains('/', StringComparison.Ordinal)
+					? itemPath.Replace('/', '\\')
+					: itemPath;
+
+				if (_localDisplayNameCache.TryGetValue(normalizedPath, out var cachedTitle))
+					item.Title = cachedTitle;
+				else
+					(uncachedItems ??= []).Add(item);
+			}
+
+			if (uncachedItems is not null)
+			{
+				await Task.Run(() =>
+				{
+					foreach (var item in uncachedItems)
+					{
+						var itemPath = item.Path!;
+						var normalizedPath = itemPath.Contains('/', StringComparison.Ordinal)
+							? itemPath.Replace('/', '\\')
+							: itemPath;
+						item.Title = ResolveLocalFolderDisplayNameCore(normalizedPath, item.Title ?? string.Empty);
+					}
+				});
+			}
+
+			for (int i = 1; i < pathBoxItems.Count; i++)
+			{
+				var item = pathBoxItems[i];
+				item.ChevronToolTip = string.Format(chevronToolTipFormat, item.Title);
+			}
+		}
+
+		private static string ResolveLocalFolderDisplayNameCore(string normalizedFolderPath, string fallbackName)
+		{
+			const System.IO.FileAttributes desktopIniFlags = System.IO.FileAttributes.ReadOnly | System.IO.FileAttributes.System;
+
+			var attributes = Win32Helper.GetFileAttributes(normalizedFolderPath);
+			var title = fallbackName;
+
+			// The shell only reads desktop.ini for folders marked ReadOnly or System, and keeps the raw name for junctions.
+			if (attributes != System.IO.FileAttributes.None &&
+				(attributes & desktopIniFlags) != 0 &&
+				(attributes & System.IO.FileAttributes.ReparsePoint) == 0)
+			{
+				title = Win32Helper.GetLocalizedName(normalizedFolderPath) ?? fallbackName;
+			}
+
+			if (attributes != System.IO.FileAttributes.None)
+				CacheLocalDisplayName(normalizedFolderPath, title);
+
+			return title;
+		}
+
+		private static void CacheLocalDisplayName(string path, string displayName)
+		{
+			if (_localDisplayNameCache.Count >= MAX_LOCAL_DISPLAY_NAME_CACHE_SIZE)
+				_localDisplayNameCache.Clear();
+
+			_localDisplayNameCache[path] = displayName;
+		}
+
+		private static string? TryGetDriveDisplayName(string drivePath)
+		{
+			var trimmedDrivePath = drivePath.TrimPath();
+			if (string.IsNullOrEmpty(trimmedDrivePath))
+				return null;
+
+			var drivesViewModel = Ioc.Default.GetRequiredService<DrivesViewModel>();
+			lock (drivesViewModel.Drives)
+			{
+				foreach (var item in drivesViewModel.Drives)
+				{
+					if (item is DriveItem { ItemType: NavigationControlItemType.Drive, Path: not null } drive &&
+						string.Equals(drive.Path.TrimPath(), trimmedDrivePath, StringComparison.OrdinalIgnoreCase) &&
+						!string.IsNullOrEmpty(drive.Text))
+					{
+						return drive.Text;
+					}
+				}
+			}
+
+			return null;
 		}
 
 		public static string GetResolvedPath(string path, bool isFtp)
@@ -356,11 +507,8 @@ namespace Files.App.Utils.Storage
 			}
 			else if (component.EndsWith(':'))
 			{
-				var drivesViewModel = Ioc.Default.GetRequiredService<DrivesViewModel>();
-
-				var drives = drivesViewModel.Drives.Cast<DriveItem>();
-				var drive = drives.FirstOrDefault(y => y.ItemType is NavigationControlItemType.Drive && y.Path!.Contains(component, StringComparison.OrdinalIgnoreCase));
-				title = drive is not null ? drive.Text : string.Format(Strings.DriveWithLetter.GetLocalizedResource(), component);
+				title = TryGetDriveDisplayName(path)
+					?? string.Format(Strings.DriveWithLetter.GetLocalizedResource(), component);
 			}
 			else
 			{

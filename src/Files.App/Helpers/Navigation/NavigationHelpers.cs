@@ -5,6 +5,7 @@ using Files.Shared.Helpers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using System.Collections.Concurrent;
 using System.IO;
 using Windows.Storage;
 using Windows.Storage.Search;
@@ -23,6 +24,8 @@ namespace Files.App.Helpers
 		private static MainPageViewModel MainPageViewModel { get; } = Ioc.Default.GetRequiredService<MainPageViewModel>();
 		private static DrivesViewModel DrivesViewModel { get; } = Ioc.Default.GetRequiredService<DrivesViewModel>();
 		private static INetworkService NetworkService { get; } = Ioc.Default.GetRequiredService<INetworkService>();
+
+		private static readonly ConcurrentDictionary<char, byte> _fixedDriveCache = new();
 
 		/// <summary>
 		/// Opens the path in a new tab.
@@ -674,18 +677,53 @@ namespace Files.App.Helpers
 				return Task.FromResult(false);
 			}
 
+			var driveLetter = char.ToUpperInvariant(path[0]);
+			if (TryGetKnownDriveType(driveLetter, out var knownDriveType))
+			{
+				if (knownDriveType != Data.Items.DriveType.Fixed)
+					return Task.FromResult(false);
+
+				return Task.Run(() => FolderHelpers.CheckFolderAccessWithWin32(path));
+			}
+
+			if (_fixedDriveCache.ContainsKey(driveLetter))
+				return Task.Run(() => FolderHelpers.CheckFolderAccessWithWin32(path));
+
 			return Task.Run(() =>
 			{
 				try
 				{
-					return new DriveInfo(path).DriveType == System.IO.DriveType.Fixed &&
-						FolderHelpers.CheckFolderAccessWithWin32(path);
+					if (new DriveInfo(path).DriveType != System.IO.DriveType.Fixed)
+						return false;
+
+					_fixedDriveCache.TryAdd(driveLetter, 0);
+					return FolderHelpers.CheckFolderAccessWithWin32(path);
 				}
 				catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
 				{
 					return false;
 				}
 			});
+		}
+
+		private static bool TryGetKnownDriveType(char driveLetter, out Data.Items.DriveType driveType)
+		{
+			lock (DrivesViewModel.Drives)
+			{
+				foreach (var item in DrivesViewModel.Drives)
+				{
+					if (item is DriveItem { ItemType: NavigationControlItemType.Drive, Path: { Length: >= 2 } drivePath } drive &&
+						drivePath[1] == ':' &&
+						char.ToUpperInvariant(drivePath[0]) == driveLetter)
+					{
+						driveType = drive.Type;
+						return true;
+					}
+				}
+			}
+
+			driveType = Data.Items.DriveType.Unknown;
+			return false;
 		}
 
 		private static async Task<FilesystemResult> OpenFile(string path, IShellPage associatedInstance, ShellLinkItem shortcutInfo, bool openViaApplicationPicker = false, string? args = default)

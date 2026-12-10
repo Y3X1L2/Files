@@ -407,3 +407,7 @@ SBSP_ABSOLUTE
 K32EmptyWorkingSet
 GetDoubleClickTime
 SHChangeNotify
+GetDC
+ReleaseDC
+GetDIBits
+GetIconInfo

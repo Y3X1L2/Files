@@ -579,7 +579,8 @@
 								AutomationProperties.Name="{helpers:ResourceString Name=SelectAll}"
 								Checked="SelectAllCheckbox_Checked"
 								ToolTipService.ToolTip="{helpers:ResourceString Name=SelectAll}"
-								Unchecked="SelectAllCheckbox_Unchecked" />
+								Unchecked="SelectAllCheckbox_Unchecked"
+								Visibility="{x:Bind local:BaseLayoutPage.FolderDisplaySettings.ShowCheckboxesWhenSelectingItems, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
 
 							<!--  Item Name  -->
 							<uc:DataGridHeader
@@ -924,7 +925,6 @@
 									HorizontalAlignment="Stretch"
 									AutomationProperties.Name="{x:Bind Name, Mode=OneWay}"
 									IsRightTapEnabled="True"
-									Loaded="StackPanel_Loaded"
 									Orientation="Horizontal">
 									<!--  Item Thumbnail  -->
 									<Grid
@@ -963,7 +963,7 @@
 												Margin="2"
 												HorizontalAlignment="Left"
 												VerticalAlignment="Bottom"
-												x:Load="True"
+												x:Load="{x:Bind HasIconOverlay, Mode=OneWay}"
 												Source="{x:Bind IconOverlay, Mode=OneWay}"
 												Stretch="Uniform" />
 											<Viewbox
@@ -992,10 +992,15 @@
 											Width="20"
 											MinWidth="0"
 											HorizontalAlignment="Center"
+											x:Load="{x:Bind local:BaseLayoutPage.FolderDisplaySettings.ShowCheckboxesWhenSelectingItems, Mode=OneWay}"
 											AutomationProperties.AccessibilityView="Raw"
 											Checked="ItemSelected_Checked"
 											DoubleTapped="SelectionCheckbox_DoubleTapped"
+											Loaded="SelectionCheckbox_Loaded"
 											Opacity="0"
+											PointerCanceled="SelectionCheckbox_PointerCanceled"
+											PointerEntered="SelectionCheckbox_PointerEntered"
+											PointerExited="SelectionCheckbox_PointerExited"
 											Unchecked="ItemSelected_Unchecked" />
 
 									</Grid>
@@ -1025,6 +1030,7 @@
 											MaxWidth="{Binding Path=MaxWidthForRenameTextbox, ElementName=PageRoot, Mode=OneWay}"
 											HorizontalAlignment="Left"
 											VerticalAlignment="Center"
+											x:Load="False"
 											BeforeTextChanging="ItemNameTextBox_BeforeTextChanging"
 											Visibility="Collapsed">
 											<TextBox.Resources>
@@ -1275,15 +1281,16 @@
 											Text="{x:Bind SizeText, Mode=OneWay}"
 											Visibility="{x:Bind ShowViewSizeButton, Mode=OneWay, Converter={StaticResource NegatedBoolToVisibilityConverter}}" />
 										<HyperlinkButton
+											x:Name="ViewSizeButton"
 											Padding="0"
 											HorizontalAlignment="Left"
 											VerticalAlignment="Center"
+											x:Load="{x:Bind ShowViewSizeButton, Mode=OneWay}"
 											Click="ViewSizeButton_Click"
 											Content="{helpers:ResourceString Name=ViewSize}"
 											FontFamily="{ThemeResource ContentControlThemeFontFamily}"
 											FontSize="{StaticResource CaptionTextBlockFontSize}"
-											FontWeight="Normal"
-											Visibility="{x:Bind ShowViewSizeButton, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+											FontWeight="Normal" />
 									</Grid>
 
 									<!--  Item Sync Status Badge  -->
@@ -1298,9 +1305,11 @@
 										ToolTipService.ToolTip="{x:Bind SyncStatusUI.SyncStatusString, Mode=OneWay}"
 										Visibility="{Binding Path=ColumnsViewModel.StatusColumn.Visibility, ElementName=PageRoot, Mode=OneWay}">
 										<controls:ThemedIcon
+											x:Name="ItemStatusIcon"
 											Width="16"
 											Height="16"
 											HorizontalAlignment="Left"
+											x:Load="{x:Bind SyncStatusUI.LoadSyncStatus, Mode=OneWay}"
 											Style="{x:Bind SyncStatusUI.ThemedIconStyle, Mode=OneWay}" />
 									</Border>
 
@@ -1310,7 +1319,6 @@
 											<VisualState x:Name="HideCheckbox" />
 											<VisualState x:Name="ShowCheckbox">
 												<VisualState.Setters>
-													<Setter Target="SelectionCheckbox.Opacity" Value="1" />
 													<Setter Target="IconBox.Opacity" Value="0" />
 												</VisualState.Setters>
 											</VisualState>

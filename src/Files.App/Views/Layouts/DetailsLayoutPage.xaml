@@ -781,7 +781,11 @@
 					<!--  ListView Item Displaying Style  -->
 					<ListView.ItemsPanel>
 						<ItemsPanelTemplate>
-							<ItemsStackPanel AreStickyGroupHeadersEnabled="False" Orientation="Vertical" />
+							<!--  Keep a scroll buffer without reactivating several screens of offscreen cells on tab switches.  -->
+							<ItemsStackPanel
+								AreStickyGroupHeadersEnabled="False"
+								CacheLength="0.5"
+								Orientation="Vertical" />
 						</ItemsPanelTemplate>
 					</ListView.ItemsPanel>
 

@@ -31,10 +31,12 @@
 			<converters:NullToVisibilityCollapsedConverter x:Key="NullToVisibilityCollapsedConverter" />
 			<converters1:BoolNegationConverter x:Key="BoolNegationConverter" />
 			<converters:VisibilityInvertConverter x:Key="VisibilityInvertConverter" />
-			<converters1:BoolToObjectConverter
-				x:Key="SearchSuggestionGlyphConverter"
-				FalseValue="&#xE7C3;"
-				TrueValue="&#xE81C;" />
+
+			<LinearGradientBrush x:Key="NaturalLanguageSearchIconBrush" StartPoint="0,0" EndPoint="1,1">
+				<GradientStop Offset="0" Color="#2D7FF9" />
+				<GradientStop Offset="0.5" Color="#A855F7" />
+				<GradientStop Offset="1" Color="#F2649E" />
+			</LinearGradientBrush>
 
 			<ResourceDictionary.MergedDictionaries>
 				<ResourceDictionary Source="ms-appx:///UserControls/KeyboardShortcut/KeyboardShortcut.xaml" />
@@ -231,6 +233,7 @@
 			x:Name="Omnibar"
 			Grid.Column="1"
 			x:Load="{x:Bind ViewModel.LoadOmnibar, Mode=OneWay}"
+			ClearButtonToolTip="{helpers:ResourceString Name=Clear}"
 			CurrentSelectedModeName="{x:Bind ViewModel.OmnibarCurrentSelectedModeName, Mode=TwoWay}"
 			FocusRedirectRequested="Omnibar_FocusRedirectRequested"
 			IsFocusedChanged="Omnibar_IsFocusedChanged"
@@ -244,6 +247,7 @@
 				IconOnActive="{controls:ThemedIconMarkup Style={StaticResource App.ThemedIcons.Omnibar.Path}, IsFilled=True}"
 				IconOnInactive="{controls:ThemedIconMarkup Style={StaticResource App.ThemedIcons.Omnibar.Path}, IconType=Outline}"
 				IsDefault="True"
+				IsFirstSuggestionAutoSelected="{x:Bind ViewModel.IsPathModeSuggestionAutoSelected, Mode=OneWay}"
 				ItemsSource="{x:Bind ViewModel.PathModeSuggestionItems, Mode=OneWay}"
 				ModeName="{x:Bind Commands.EditPath.LabelWithHotKey, Mode=OneWay}"
 				PlaceholderText="{helpers:ResourceString Name=OmnibarPathModeTextPlaceholder}"
@@ -285,7 +289,20 @@
 				</controls:OmnibarMode.ContentOnInactive>
 				<controls:OmnibarMode.ItemTemplate>
 					<DataTemplate x:DataType="datamodels:OmnibarPathModeSuggestionModel">
-						<TextBlock Text="{x:Bind DisplayName, Mode=OneTime}" />
+						<Grid ColumnSpacing="12">
+							<Grid.ColumnDefinitions>
+								<ColumnDefinition Width="Auto" />
+								<ColumnDefinition Width="*" />
+							</Grid.ColumnDefinitions>
+							<TextBlock MinWidth="{x:Bind NameMinWidth, Mode=OneTime}">
+								<Run FontWeight="SemiBold" Text="{x:Bind DisplayNameMatch, Mode=OneTime}" /><Run Text="{x:Bind DisplayNameAfterMatch, Mode=OneTime}" />
+							</TextBlock>
+							<TextBlock
+								Grid.Column="1"
+								Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+								Text="{x:Bind Description, Mode=OneTime}"
+								TextTrimming="CharacterEllipsis" />
+						</Grid>
 					</DataTemplate>
 				</controls:OmnibarMode.ItemTemplate>
 			</controls:OmnibarMode>
@@ -295,6 +312,7 @@
 				IconOnActive="{controls:ThemedIconMarkup Style={StaticResource App.ThemedIcons.Omnibar.Commands}, IsFilled=True}"
 				IconOnInactive="{controls:ThemedIconMarkup Style={StaticResource App.ThemedIcons.Omnibar.Commands}, IconType=Outline}"
 				IsAutoFocusEnabled="True"
+				IsFirstSuggestionAutoSelected="True"
 				ItemsSource="{x:Bind ViewModel.OmnibarCommandPaletteModeSuggestionItems, Mode=OneWay}"
 				ModeName="{x:Bind Commands.OpenCommandPalette.LabelWithHotKey, Mode=OneWay}"
 				PlaceholderText="{helpers:ResourceString Name=OmnibarCommandPaletteModeTextPlaceholder}"
@@ -348,9 +366,10 @@
 
 			<controls:OmnibarMode
 				x:Name="OmnibarSearchMode"
-				IconOnActive="{controls:ThemedIconMarkup Style={StaticResource App.ThemedIcons.Omnibar.Search}, IsFilled=True}"
-				IconOnInactive="{controls:ThemedIconMarkup Style={StaticResource App.ThemedIcons.Omnibar.Search}, IconType=Outline}"
+				IconOnActive="{x:Bind GetSearchModeIcon(ViewModel.IsNaturalLanguageSearchAvailable, x:True), Mode=OneWay}"
+				IconOnInactive="{x:Bind GetSearchModeIcon(ViewModel.IsNaturalLanguageSearchAvailable, x:False), Mode=OneWay}"
 				IsAutoFocusEnabled="True"
+				IsFirstSuggestionAutoSelected="True"
 				ItemsSource="{x:Bind ViewModel.OmnibarSearchModeSuggestionItems, Mode=OneWay}"
 				ModeName="{x:Bind Commands.Search.LabelWithHotKey, Mode=OneWay}"
 				PlaceholderText="{x:Bind ViewModel.OmnibarSearchModePlaceholder, Mode=OneWay}"
@@ -379,7 +398,7 @@
 									x:Name="EmptyIconGlyph"
 									x:Load="{x:Bind NeedsPlaceholderGlyph, Mode=OneWay}"
 									FontSize="14"
-									Glyph="{x:Bind IsRecentSearch, Mode=OneTime, Converter={StaticResource SearchSuggestionGlyphConverter}}" />
+									Glyph="{x:Bind PlaceholderGlyph, Mode=OneTime}" />
 								<Viewbox
 									x:Name="ShortcutGlyphElement"
 									Width="10"
@@ -391,7 +410,7 @@
 								</Viewbox>
 							</Grid>
 							<StackPanel Grid.Column="1" VerticalAlignment="Center">
-								<TextBlock Text="{x:Bind Name, Mode=OneWay}" />
+								<TextBlock Text="{x:Bind DisplayName, Mode=OneTime}" />
 								<TextBlock
 									FontSize="12"
 									Foreground="{ThemeResource TextFillColorSecondaryBrush}"
@@ -424,6 +443,7 @@
 				Background="Transparent"
 				BorderBrush="Transparent"
 				IsChecked="{x:Bind Commands.ToggleShelfPane.IsOn, Mode=TwoWay}"
+				ToolTipService.Placement="Bottom"
 				ToolTipService.ToolTip="{x:Bind Commands.ToggleShelfPane.LabelWithHotKey, Mode=OneWay}">
 				<controls:ThemedIcon
 					Width="16"
@@ -439,6 +459,7 @@
 				AccessKeyInvoked="Button_AccessKeyInvoked"
 				AutomationProperties.Name="{helpers:ResourceString Name=StatusCenter}"
 				Style="{StaticResource AddressToolbarButtonStyle}"
+				ToolTipService.Placement="Bottom"
 				ToolTipService.ToolTip="{helpers:ResourceString Name=StatusCenter}"
 				Visibility="{x:Bind ViewModel.ShowStatusCenterButton, Mode=OneWay}">
 
@@ -504,6 +525,7 @@
 				Command="{x:Bind ViewModel.UpdateCommand, Mode=OneWay}"
 				IsEnabled="{x:Bind ViewModel.IsUpdating, Mode=OneWay, Converter={StaticResource BoolNegationConverter}}"
 				Style="{StaticResource AddressToolbarButtonStyle}"
+				ToolTipService.Placement="Bottom"
 				ToolTipService.ToolTip="{helpers:ResourceString Name=UpdateFiles}">
 				<Grid>
 					<!--  Icon  -->

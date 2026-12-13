@@ -16,6 +16,8 @@ namespace Files.App
 			public const string BingMapsSecret = "bingmapskey.secret";
 
 			public const string SentrySecret = "sentry.secret";
+
+			public const string LanguageModelLafToken = "languagemodellaftoken.secret";
 		}
 
 		public static class KnownImageFormats
@@ -153,14 +155,9 @@ namespace Files.App
 		public static class ResourceFilePaths
 		{
 			/// <summary>
-			/// The path to the json file containing a list of file properties to be loaded in the properties window details page.
+			/// The path to the json file containing the list of file properties shown in the properties window details page and the preview pane.
 			/// </summary>
 			public const string DetailsPagePropertiesJsonPath = @"ms-appx:///Assets/Resources/PropertiesInformation.json";
-
-			/// <summary>
-			/// The path to the json file containing a list of file properties to be loaded in the preview pane.
-			/// </summary>
-			public const string PreviewPaneDetailsPropertiesJsonPath = @"ms-appx:///Assets/Resources/PreviewPanePropertiesInformation.json";
 		}
 
 		public static class Filesystem
@@ -221,6 +218,10 @@ namespace Files.App
 			public static readonly string SystemRootPath = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
 
 			public static readonly string RecentItemsPath = Environment.GetFolderPath(Environment.SpecialFolder.Recent);
+
+			public static readonly string AutomaticDestinationsPath = System.IO.Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft", "Windows", "Recent", "AutomaticDestinations");
+
+			public const string QuickAccessDestinationsFileName = "f01b4d95cf55d32a.automaticDestinations-ms";
 
 			public static readonly string SystemDrivePath;
 

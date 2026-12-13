@@ -39,6 +39,7 @@ namespace Files.App.ViewModels
 		private readonly SemaphoreSlim bulkOperationSemaphore;
 		private readonly SemaphoreSlim loadThumbnailSemaphore;
 		private readonly SemaphoreSlim gitPropertiesSemaphore;
+		private readonly ConcurrentDictionary<IGitItem, byte> pendingGitLoads = new();
 		private readonly ConcurrentDictionary<string, CancellationTokenSource> thumbnailRetryDebounce;
 		private readonly ConcurrentDictionary<string, (uint IconSize, bool CheckedCachedThumbnail)> initialThumbnailLoads;
 		private readonly ConcurrentQueue<(uint Action, string FileName)> operationQueue;
@@ -72,7 +73,10 @@ namespace Files.App.ViewModels
 		private readonly IContentPageContext ContentPageContext = Ioc.Default.GetRequiredService<IContentPageContext>();
 
 		// Only used for Binding and ApplyFilesAndFoldersChangesAsync, don't manipulate on this!
-		public BulkConcurrentObservableCollection<ListedItem> FilesAndFolders { get; }
+		public GroupableBulkConcurrentObservableCollection<ListedItem> FilesAndFolders { get; }
+
+		// Number of folders in FilesAndFolders
+		public int FoldersCount { get; private set; }
 
 		private readonly LayoutPreferencesManager folderSettings;
 
@@ -322,6 +326,7 @@ namespace Files.App.ViewModels
 			}
 
 			WorkingDirectoryModified?.Invoke(this, new WorkingDirectoryModifiedEventArgs { Path = value, IsLibrary = isLibrary, Name = name });
+			_ = ShellFolderColumns.GetAsync(value);
 
 			if (isLibrary || FtpHelpers.IsFtpPath(value) || !Path.IsPathRooted(value))
 			{
@@ -543,6 +548,7 @@ namespace Files.App.ViewModels
 
 			// The previous listing stays visible through navigation, so drop it before showing the indicator
 			FilesAndFolders.Clear();
+			FoldersCount = 0;
 			IsLocationUnavailable = true;
 		}
 
@@ -953,7 +959,7 @@ namespace Files.App.ViewModels
 			if (!Constants.UserEnvironmentPaths.RecycleBinPath.Equals(CurrentFolder?.ItemPath, StringComparison.OrdinalIgnoreCase))
 				return;
 
-			using var folderItem = SafetyExtensions.IgnoreExceptions(() => new ShellItem(e.FullPath));
+			using var folderItem = SafetyExtensions.IgnoreExceptions(() => new ShellItem(ShellPath.GetRecycleBinParsingName(e.FullPath)));
 			if (folderItem is null)
 				return;
 
@@ -968,6 +974,24 @@ namespace Files.App.ViewModels
 			await AddFileOrFolderAsync(newListedItem);
 			await OrderFilesAndFoldersAsync();
 			await ApplyFilesAndFoldersChangesAsync();
+		}
+
+		public async Task CalculateFolderSizeAsync(ListedItem item, CancellationToken cancellationToken = default)
+		{
+			item.IsCalculatingSize = true;
+			var updateTask = Task.Run(() => folderSizeProvider.UpdateAsync(item.ItemPath!, cancellationToken));
+
+			try
+			{
+				if (await Task.WhenAny(updateTask, Task.Delay(300)) != updateTask)
+					item.ShowCalculatingText = true;
+				await updateTask;
+			}
+			finally
+			{
+				item.ShowCalculatingText = false;
+				item.IsCalculatingSize = false;
+			}
 		}
 
 		private async void FolderSizeProvider_SizeChanged(object? sender, Services.SizeProvider.SizeChangedEventArgs e)
@@ -1114,6 +1138,7 @@ namespace Files.App.ViewModels
 					AppMemoryHelper.RequestTrim();
 				filesAndFolders.Clear();
 				FilesAndFolders.Clear();
+				FoldersCount = 0;
 			}
 			CancelSearch();
 		}
@@ -1314,6 +1339,8 @@ namespace Files.App.ViewModels
 						? filesAndFoldersLocal
 						: await Task.Run(() => filesAndFoldersLocal.Where(x => MatchesFilter(x, filter)).ToList(), cancellationToken);
 
+					var displayedFoldersCount = displayedFilesAndFolders.Count(x => x.PrimaryItemAttribute == StorageItemTypes.Folder && !x.IsArchive);
+
 					await dispatcherQueue.EnqueueOrInvokeAsync(() =>
 					{
 						try
@@ -1325,6 +1352,7 @@ namespace Files.App.ViewModels
 								return;
 
 							pendingSearchResults.Clear();
+							FoldersCount = displayedFoldersCount;
 
 							if (FilesAndFolders.IsGrouped)
 							{
@@ -1394,7 +1422,7 @@ namespace Files.App.ViewModels
 			});
 		}
 
-		private Task OrderFilesAndFoldersAsync()
+		private async Task OrderFilesAndFoldersAsync()
 		{
 			void OrderEntries()
 			{
@@ -1405,15 +1433,62 @@ namespace Files.App.ViewModels
 					folderSettings.DirectorySortOption,
 					folderSettings.DirectorySortDirection,
 					folderSettings.SortDirectoriesAlongsideFiles,
-					folderSettings.SortFilesFirst));
+					folderSettings.SortFilesFirst, folderSettings.DirectorySortPropertyId));
 			}
 
+			await LoadColumnValuesAsync(
+				folderSettings.DirectoryGroupOption == GroupOption.Property ? folderSettings.DirectoryGroupPropertyId : null,
+				folderSettings.DirectorySortOption == SortOption.Property ? folderSettings.DirectorySortPropertyId : null);
+
+			if (folderSettings.DirectorySortOption == SortOption.FileTag)
+				await LoadFileTagsAsync();
+
 			if (dispatcherQueue.HasThreadAccess)
-				return Task.Run(OrderEntries);
+			{
+				await Task.Run(OrderEntries);
+				return;
+			}
 
 			OrderEntries();
+		}
 
-			return Task.CompletedTask;
+		// Tags are otherwise only read for the rows that were shown
+		private async Task LoadFileTagsAsync()
+		{
+			var items = filesAndFolders.Where(x => x.FileTags is null).ToList();
+			if (items.Count == 0)
+				return;
+
+			var tags = await Task.Run(() => items.Select(x => FileTagsHelper.ReadFileTag(x.GetRequiredPath())).ToList());
+			await dispatcherQueue.EnqueueOrInvokeAsync(() =>
+			{
+				for (var i = 0; i < items.Count; i++)
+					items[i].FileTags ??= tags[i];
+			});
+		}
+
+		private async Task LoadColumnValuesAsync(params string?[] columnIds)
+		{
+			var propertyIds = columnIds.Where(ColumnValueHelper.IsShellPropertyColumn).Distinct().Cast<string>().ToArray();
+			var gitProperties = columnIds.Where(ColumnValueHelper.IsGitColumn)
+				.Aggregate(GitProperties.None, (properties, id) => properties | (id == DetailsLayoutColumnIds.GitStatus ? GitProperties.Status : GitProperties.Commit));
+			if (isDisposed || (propertyIds.Length == 0 && gitProperties is GitProperties.None))
+				return;
+
+			CancellationToken token;
+			try
+			{
+				token = loadPropsCTS.Token;
+			}
+			catch (ObjectDisposedException)
+			{
+				return;
+			}
+
+			var items = filesAndFolders.ToList();
+			await Task.WhenAll(
+				ShellPropertyValueLoader.LoadAsync(items, propertyIds, token),
+				LoadGitPropertiesAsync(items.OfType<IGitItem>().ToArray(), gitProperties, token));
 		}
 
 		private void OrderGroups(CancellationToken token = default)
@@ -1428,7 +1503,7 @@ namespace Files.App.ViewModels
 					return;
 
 				gp.Order(list => SortingHelper.OrderFileList(list, folderSettings.DirectorySortOption, folderSettings.DirectorySortDirection,
-					folderSettings.SortDirectoriesAlongsideFiles, folderSettings.SortFilesFirst));
+					folderSettings.SortDirectoriesAlongsideFiles, folderSettings.SortFilesFirst, folderSettings.DirectorySortPropertyId));
 			}
 
 			if (FilesAndFolders.GroupedCollection is null || FilesAndFolders.GroupedCollection.IsSorted)
@@ -1441,7 +1516,7 @@ namespace Files.App.ViewModels
 					FilesAndFolders.GroupedCollection.Order(x => x.OrderBy(y => y.First().PrimaryItemAttribute != StorageItemTypes.Folder || y.First().IsArchive)
 						.ThenBy(y => y.Model.SortIndexOverride).ThenBy(y => y.Model.Text));
 				else
-					FilesAndFolders.GroupedCollection.Order(x => x.OrderBy(y => y.Model.SortIndexOverride).ThenBy(y => y.Model.Text));
+					FilesAndFolders.GroupedCollection.Order(x => x.OrderBy(y => y.Model.SortIndexOverride == GroupingHelper.EmptyPropertyGroupIndex).ThenBy(y => y.Model.SortIndexOverride).ThenBy(y => y.Model.Text));
 			}
 			else
 			{
@@ -1450,7 +1525,7 @@ namespace Files.App.ViewModels
 					FilesAndFolders.GroupedCollection.Order(x => x.OrderBy(y => y.First().PrimaryItemAttribute != StorageItemTypes.Folder || y.First().IsArchive)
 						.ThenByDescending(y => y.Model.SortIndexOverride).ThenByDescending(y => y.Model.Text));
 				else
-					FilesAndFolders.GroupedCollection.Order(x => x.OrderByDescending(y => y.Model.SortIndexOverride).ThenByDescending(y => y.Model.Text));
+					FilesAndFolders.GroupedCollection.Order(x => x.OrderBy(y => y.Model.SortIndexOverride == GroupingHelper.EmptyPropertyGroupIndex).ThenByDescending(y => y.Model.SortIndexOverride).ThenByDescending(y => y.Model.Text));
 			}
 
 			FilesAndFolders.GroupedCollection.IsSorted = true;
@@ -1471,7 +1546,11 @@ namespace Files.App.ViewModels
 
 			try
 			{
+				if (folderSettings.DirectoryGroupOption == GroupOption.Property)
+					await LoadColumnValuesAsync(folderSettings.DirectoryGroupPropertyId);
+
 				await bulkOperationSemaphore.WaitAsync(token);
+
 				var isSemaphoreReleased = false;
 				try
 				{
@@ -1516,6 +1595,9 @@ namespace Files.App.ViewModels
 						bulkOperationSemaphore.Release();
 				}
 			}
+			catch (OperationCanceledException)
+			{
+			}
 			catch (Exception ex)
 			{
 				App.Logger.LogWarning(ex, ex.Message);
@@ -1550,8 +1632,8 @@ namespace Files.App.ViewModels
 
 		public void UpdateGroupOptions()
 		{
-			FilesAndFolders.ItemGroupKeySelector = GroupingHelper.GetItemGroupKeySelector(folderSettings.DirectoryGroupOption, folderSettings.DirectoryGroupByDateUnit);
-			var groupInfoSelector = GroupingHelper.GetGroupInfoSelector(folderSettings.DirectoryGroupOption, folderSettings.DirectoryGroupByDateUnit);
+			FilesAndFolders.ItemGroupKeySelector = GroupingHelper.GetItemGroupKeySelector(folderSettings.DirectoryGroupOption, folderSettings.DirectoryGroupByDateUnit, folderSettings.DirectoryGroupPropertyId);
+			var groupInfoSelector = GroupingHelper.GetGroupInfoSelector(folderSettings.DirectoryGroupOption, folderSettings.DirectoryGroupByDateUnit, folderSettings.DirectoryGroupPropertyId);
 			FilesAndFolders.GetGroupHeaderInfo = groupInfoSelector.Item1;
 			FilesAndFolders.GetExtendedGroupHeaderInfo = groupInfoSelector.Item2;
 		}
@@ -1804,7 +1886,7 @@ namespace Files.App.ViewModels
 			=> extension is not null && _perFileIconExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase);
 
 		// Types whose icon is embedded in the file itself rather than shared by the extension
-		private static readonly string[] _perFileIconExtensions = [".ico", ".cur", ".ani", ".scr", ".msc", ".appref-ms"];
+		private static readonly string[] _perFileIconExtensions = [".ico", ".cur", ".ani", ".scr", ".msc", ".appref-ms", ".lnk", ".url"];
 
 		private static void SetFileTag(ListedItem item)
 		{
@@ -1816,9 +1898,7 @@ namespace Files.App.ViewModels
 		{
 			var result = new ConcurrentDictionary<string, ulong?>(StringComparer.OrdinalIgnoreCase);
 			var dbInstance = FileTagsHelper.GetDbInstance();
-			var entries = !string.IsNullOrEmpty(directoryPath) && Path.IsPathRooted(directoryPath)
-				? dbInstance.GetAllUnderPath(directoryPath)
-				: dbInstance.GetAll();
+			var entries = dbInstance.GetAllUnderPath(Path.IsPathRooted(directoryPath) ? directoryPath : null);
 			foreach (var entry in entries)
 			{
 				if (!string.IsNullOrEmpty(entry.FilePath))
@@ -2520,8 +2600,21 @@ namespace Files.App.ViewModels
 			finally
 			{
 				itemLoadQueue.TryRemove(itemPath, out _);
-				await RefreshTagGroups();
+				await RefreshOutdatedTagGroupsAsync();
 			}
+		}
+
+		// Regrouping recycles the rows and reloads their properties, so only regroup when an item is in the wrong group
+		private Task RefreshOutdatedTagGroupsAsync()
+		{
+			if (!itemLoadQueue.IsEmpty() ||
+				folderSettings.DirectoryGroupOption is not GroupOption.FileTag ||
+				FilesAndFolders.ItemGroupKeySelector is not { } getGroupKey)
+				return Task.CompletedTask;
+
+			return FilesAndFolders.ToList().Any(x => x.Key != getGroupKey(x))
+				? RefreshTagGroups()
+				: Task.CompletedTask;
 		}
 
 		public async Task RefreshTagGroups()
@@ -2687,6 +2780,7 @@ namespace Files.App.ViewModels
 				gitItem.StatusPropertiesInitialized = true;
 			if (getCommit)
 				gitItem.CommitPropertiesInitialized = true;
+			pendingGitLoads.TryAdd(gitItem, 0);
 
 			try
 			{
@@ -2824,30 +2918,7 @@ namespace Files.App.ViewModels
 					await dispatcherQueue.EnqueueOrInvokeAsync(() =>
 					{
 						token.ThrowIfCancellationRequested();
-
-						if (getStatus)
-						{
-							gitItem.UnmergedGitStatusIcon = gitItemModel.Status switch
-							{
-								ChangeKind.Added => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Added"],
-								ChangeKind.Deleted => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Removed"],
-								ChangeKind.Modified => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Modified"],
-								ChangeKind.Untracked => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Removed"],
-								_ => null,
-							};
-							gitItem.UnmergedGitStatusName = gitItemModel.StatusHumanized;
-						}
-
-						if (getCommit)
-						{
-							gitItem.GitLastCommitDate = gitItemModel.LastCommitDate;
-							gitItem.GitLastCommitMessage = gitItemModel.LastCommitMessage;
-							gitItem.GitLastCommitAuthor = gitItemModel.LastCommitAuthor;
-							gitItem.GitLastCommitSha = gitItemModel.LastCommitSha is { Length: >= 7 } sha
-								? sha[..7]
-								: gitItemModel.LastCommitSha;
-							gitItem.GitLastCommitFullSha = gitItemModel.LastCommitSha;
-						}
+						ApplyGitProperties(gitItem, gitItemModel, getStatus, getCommit);
 					}, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
 				}
 
@@ -2870,8 +2941,128 @@ namespace Files.App.ViewModels
 						gitItem.CommitPropertiesInitialized = false;
 				}
 
+				pendingGitLoads.TryRemove(gitItem, out _);
 				if (semaphoreEntered)
 					gitPropertiesSemaphore.Release();
+			}
+		}
+
+		private async Task LoadGitPropertiesAsync(IReadOnlyList<IGitItem> gitItems, GitProperties properties, CancellationToken token)
+		{
+			if (properties is GitProperties.None || isDisposed)
+				return;
+
+			(IGitItem Item, bool GetStatus, bool GetCommit)[] loads = [];
+			var loaded = new HashSet<IGitItem>();
+			var semaphoreEntered = false;
+			try
+			{
+				await gitPropertiesSemaphore.WaitAsync(token);
+				semaphoreEntered = true;
+
+				// Items with a single load still waiting are read here too
+				loads = gitItems
+					.Select(gitItem => (Item: gitItem,
+						GetStatus: properties is (GitProperties.All or GitProperties.Status) && (!gitItem.StatusPropertiesInitialized || pendingGitLoads.ContainsKey(gitItem)),
+						GetCommit: properties is (GitProperties.All or GitProperties.Commit) && (!gitItem.CommitPropertiesInitialized || pendingGitLoads.ContainsKey(gitItem))))
+					.Where(load => load.GetStatus || load.GetCommit)
+					.ToArray();
+
+				foreach (var (gitItem, getStatus, getCommit) in loads)
+				{
+					gitItem.StatusPropertiesInitialized |= getStatus;
+					gitItem.CommitPropertiesInitialized |= getCommit;
+				}
+
+				if (loads.Length == 0)
+					return;
+
+				var models = await Task.Run(() =>
+				{
+					var repositories = new Dictionary<string, Repository>(StringComparer.OrdinalIgnoreCase);
+					try
+					{
+						var results = new GitItemModel?[loads.Length];
+						for (var i = 0; i < loads.Length; i++)
+						{
+							token.ThrowIfCancellationRequested();
+							var (gitItem, getStatus, getCommit) = loads[i];
+							if (!GitHelpers.IsRepositoryEx(gitItem.ItemPath, out var repositoryPath))
+								continue;
+
+							if (!repositories.TryGetValue(repositoryPath, out var repository))
+								repositories[repositoryPath] = repository = new Repository(repositoryPath);
+
+							results[i] = GitHelpers.GetGitInformationForItem(repository, gitItem.ItemPath, getStatus, getCommit);
+						}
+
+						return results;
+					}
+					finally
+					{
+						foreach (var repository in repositories.Values)
+							repository.Dispose();
+					}
+				}, token);
+
+				await dispatcherQueue.EnqueueOrInvokeAsync(() =>
+				{
+					for (var i = 0; i < loads.Length && !token.IsCancellationRequested; i++)
+					{
+						if (models[i] is { } model)
+							ApplyGitProperties(loads[i].Item, model, loads[i].GetStatus, loads[i].GetCommit);
+
+						loaded.Add(loads[i].Item);
+					}
+				}, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
+			}
+			catch (OperationCanceledException) when (token.IsCancellationRequested)
+			{
+			}
+			catch (Exception ex)
+			{
+				App.Logger.LogWarning(ex, "Failed to load Git properties.");
+			}
+			finally
+			{
+				foreach (var (gitItem, getStatus, getCommit) in loads.Where(load => !loaded.Contains(load.Item)))
+				{
+					if (getStatus)
+						gitItem.StatusPropertiesInitialized = false;
+					if (getCommit)
+						gitItem.CommitPropertiesInitialized = false;
+				}
+
+				if (semaphoreEntered)
+					gitPropertiesSemaphore.Release();
+			}
+		}
+
+		[WinRT.DynamicWindowsRuntimeCast(typeof(Style))]
+		private static void ApplyGitProperties(IGitItem gitItem, GitItemModel gitItemModel, bool getStatus, bool getCommit)
+		{
+			if (getStatus)
+			{
+				gitItem.UnmergedGitStatusIcon = gitItemModel.Status switch
+				{
+					ChangeKind.Added => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Added"],
+					ChangeKind.Deleted => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Removed"],
+					ChangeKind.Modified => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Modified"],
+					ChangeKind.Untracked => (Microsoft.UI.Xaml.Style)Microsoft.UI.Xaml.Application.Current.Resources["App.ThemedIcons.Status.Removed"],
+					_ => null,
+				};
+				gitItem.UnmergedGitStatusName = gitItemModel.StatusHumanized;
+			}
+
+			if (getCommit)
+			{
+				gitItem.GitLastCommitDate = gitItemModel.LastCommitDate;
+				gitItem.GitLastCommitMessage = gitItemModel.LastCommitMessage;
+				gitItem.GitLastCommitAuthor = gitItemModel.LastCommitAuthor;
+				gitItem.GitLastCommitSha = gitItemModel.LastCommitSha is { Length: >= 7 } sha
+					? sha[..7]
+					: gitItemModel.LastCommitSha;
+				gitItem.GitLastCommitFullSha = gitItemModel.LastCommitSha;
 			}
 		}
 
@@ -3160,7 +3351,7 @@ namespace Files.App.ViewModels
 						folderSettings.DirectorySortOption,
 						folderSettings.DirectorySortDirection,
 						folderSettings.SortDirectoriesAlongsideFiles,
-						folderSettings.SortFilesFirst));
+						folderSettings.SortFilesFirst, folderSettings.DirectorySortPropertyId));
 				}
 
 				var iconSizeChanged = snapshot.IconSize != GetPreloadIconSize();
@@ -3229,6 +3420,7 @@ namespace Files.App.ViewModels
 						FilesAndFolders.ApplyUngroupedSnapshot(restoredItems);
 					}
 
+					FoldersCount = snapshot.FoldersCount;
 					UpdateEmptyTextType();
 					UpdateNetworkAvailabilityInfoBar();
 					CheckForBackgroundImage();
@@ -3507,7 +3699,7 @@ namespace Files.App.ViewModels
 							folderSettings.DirectorySortOption,
 							folderSettings.DirectorySortDirection,
 							folderSettings.SortDirectoriesAlongsideFiles,
-							folderSettings.SortFilesFirst));
+							folderSettings.SortFilesFirst, folderSettings.DirectorySortPropertyId));
 					}
 
 					filesAndFolders.Clear();
@@ -3714,7 +3906,8 @@ namespace Files.App.ViewModels
 		private bool TryGetCompatibleDirectorySnapshot(string path, [NotNullWhen(true)] out DirectorySnapshot? snapshot)
 		{
 			snapshot = null;
-			if (!IsCacheableLocalDirectoryPath(path))
+			if (folderSettings.DirectorySortOption is SortOption.Property or SortOption.FileTag ||
+				folderSettings.DirectoryGroupOption == GroupOption.Property || !IsCacheableLocalDirectoryPath(path))
 				return false;
 
 			var key = NormalizeLocalCacheKey(path);
@@ -3968,6 +4161,8 @@ namespace Files.App.ViewModels
 		private async Task<DirectoryEnumeration> EnumerateItemsFromStandardFolderAsync(string path, CancellationToken cancellationToken, LibraryItem? library,
 			Task<(string? Directory, bool HasHead)>? gitProbe)
 		{
+			var workingDirectory = WorkingDirectory
+				?? throw new InvalidOperationException("The working directory has not been initialized.");
 			enumeratedCloudSyncStatus = null;
 			var tagScopePath = library is null ? path : null;
 			directoryKnownTaggedPaths ??= new Lazy<ConcurrentDictionary<string, ulong?>>(
@@ -4468,7 +4663,7 @@ namespace Files.App.ViewModels
 				{
 					FolderBackgroundImageSource = new BitmapImage
 					{
-						UriSource = new Uri(backgroundImage, UriKind.RelativeOrAbsolute),
+						UriSource = new Uri(new Uri(Path.Combine(WorkingDirectory ?? string.Empty, "desktop.ini")), backgroundImage),
 						CreateOptions = BitmapCreateOptions.IgnoreImageCache
 					};
 				}
@@ -4665,6 +4860,9 @@ namespace Files.App.ViewModels
 				if (hasSyncStatus)
 					notifyFilters |= FILE_NOTIFY_CHANGE_ATTRIBUTES;
 
+				if (UserSettingsService.FoldersSettingsService.AreAlternateStreamsVisible)
+					notifyFilters |= FILE_NOTIFY_CHANGE_STREAM_NAME | FILE_NOTIFY_CHANGE_STREAM_SIZE | FILE_NOTIFY_CHANGE_STREAM_WRITE;
+
 				var overlapped = new NativeOverlapped();
 				using var eventHandle = PInvoke.CreateEvent(null, false, false, null);
 				overlapped.EventHandle = eventHandle.DangerousGetHandle();
@@ -4757,6 +4955,40 @@ namespace Files.App.ViewModels
 				CancelIoEx(hWatchDir, IntPtr.Zero);
 				CloseHandle(hWatchDir);
 			});
+
+			var cancellationToken = watcherCTS.Token;
+			_ = Task.Run(() => QueueItemsAddedWhileLoading(path, cancellationToken));
+		}
+
+		// The watcher starts after the enumeration, so items added in between raise no notification
+		private void QueueItemsAddedWhileLoading(string path, CancellationToken cancellationToken)
+		{
+			const uint FILE_ACTION_ADDED = 0x00000001;
+
+			// A slow share shouldn't be listed a second time
+			if (DriveHelpers.IsNetworkPath(path))
+				return;
+
+			SafetyExtensions.IgnoreExceptions(() =>
+			{
+				var loadedPaths = filesAndFolders.ToList().Select(x => x.GetRequiredPath()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+				var showHiddenItems = UserSettingsService.FoldersSettingsService.ShowHiddenItems;
+
+				var addedPaths = new DirectoryInfo(path)
+					.EnumerateFileSystemInfos()
+					.Where(x => showHiddenItems || !x.Attributes.HasFlag(FileAttributes.Hidden))
+					.Select(x => Path.Combine(path, x.Name))
+					.Where(x => !loadedPaths.Contains(x))
+					.ToList();
+
+				if (addedPaths.Count == 0 || cancellationToken.IsCancellationRequested)
+					return;
+
+				foreach (var addedPath in addedPaths)
+					operationQueue.Enqueue((FILE_ACTION_ADDED, addedPath));
+
+				operationEvent.Set();
+			}, App.Logger);
 		}
 
 		private void WatchForGitChanges()
@@ -4891,6 +5123,12 @@ namespace Files.App.ViewModels
 			const uint FILE_ACTION_MODIFIED = 0x00000003;
 			const uint FILE_ACTION_RENAMED_OLD_NAME = 0x00000004;
 			const uint FILE_ACTION_RENAMED_NEW_NAME = 0x00000005;
+			const uint FILE_ACTION_ADDED_STREAM = 0x00000006;
+			const uint FILE_ACTION_REMOVED_STREAM = 0x00000007;
+			const uint FILE_ACTION_MODIFIED_STREAM = 0x00000008;
+
+			// Not a system action, requeued by the stream cases below
+			const uint FILE_ACTION_RECHECK_STREAM = 0xFFFFFFFF;
 
 			const int UPDATE_BATCH_SIZE = 32;
 			var sampler = new IntervalSampler(200);
@@ -4963,13 +5201,33 @@ namespace Files.App.ViewModels
 										{
 											operationQueue.TryDequeue(out _);
 											var newPath = nextOp.FileName;
+											var oldPath = operation.FileName;
+											var newExtension = Path.GetExtension(newPath);
+											var isFile = renamed.PrimaryItemAttribute == StorageItemTypes.File || renamed.IsArchive;
+											var isExtensionChanged = isFile && !newExtension.Equals(Path.GetExtension(oldPath), StringComparison.OrdinalIgnoreCase);
+											var newTypeName = isExtensionChanged ? FileTypesHelper.GetLocalizedTypeName(newExtension) : null;
+
 											await dispatcherQueue.EnqueueOrInvokeAsync(() =>
 											{
 												renamed.ItemPath = newPath;
 												renamed.ItemNameRaw = Path.GetFileName(newPath);
-												if (renamed.PrimaryItemAttribute == StorageItemTypes.File)
-													renamed.FileExtension = Path.GetExtension(newPath);
+												renamed.ItemFile = null;
+												if (isFile)
+													renamed.FileExtension = newExtension;
+
+												if (isExtensionChanged)
+													renamed.ItemType = string.IsNullOrEmpty(newTypeName) ? $"{newExtension.Trim('.')} {Strings.File.GetLocalizedResource()}".Trim() : newTypeName;
+
+												foreach (var adsItem in filesAndFolders.OfType<AlternateStreamItem>().Where(x => x.MainStreamPath.Equals(oldPath, StringComparison.OrdinalIgnoreCase)))
+													adsItem.ItemPath = $"{newPath}:{adsItem.ItemNameRaw}";
 											});
+
+											// The icon, size and extended properties depend on the extension
+											if (isExtensionChanged)
+											{
+												updateQueue.Enqueue(newPath);
+												_ = LoadExtendedItemPropertiesAsync(renamed);
+											}
 										}
 										else
 										{
@@ -4978,6 +5236,29 @@ namespace Files.App.ViewModels
 												anyEdits = true;
 										}
 										break;
+
+									case FILE_ACTION_ADDED_STREAM:
+									case FILE_ACTION_REMOVED_STREAM:
+									case FILE_ACTION_MODIFIED_STREAM:
+									case FILE_ACTION_RECHECK_STREAM:
+										{
+											if (await SyncAlternateStreamsAsync(operation.FileName))
+											{
+												anyEdits = true;
+											}
+											else if (operation.Action != FILE_ACTION_RECHECK_STREAM)
+											{
+												// The notification can arrive before the change is visible on disk
+												var streamPath = operation.FileName;
+												_ = Task.Delay(500, cancellationToken).ContinueWith(_ =>
+												{
+													operationQueue.Enqueue((FILE_ACTION_RECHECK_STREAM, streamPath));
+													operationEvent.Set();
+												}, TaskContinuationOptions.OnlyOnRanToCompletion);
+											}
+
+											break;
+										}
 								}
 							}
 							catch (Exception ex)
@@ -5204,8 +5485,9 @@ namespace Files.App.ViewModels
 
 			try
 			{
-				var matchingItems = filesAndFolders.ToList().Where(x => paths.Any(p => p.Equals(x.ItemPath, StringComparison.OrdinalIgnoreCase)));
+				var matchingItems = filesAndFolders.ToList().Where(x => paths.Any(p => p.Equals(x.ItemPath, StringComparison.OrdinalIgnoreCase))).ToList();
 				var results = await Task.WhenAll(matchingItems.Select(x => GetFileOrFolderUpdateInfoAsync(x, hasSyncStatus)));
+				await Task.WhenAll(matchingItems.Select(ShellPropertyValueLoader.ReloadAsync));
 
 				await dispatcherQueue.EnqueueOrInvokeAsync(() =>
 				{
@@ -5287,7 +5569,7 @@ namespace Files.App.ViewModels
 					if (UserSettingsService.FoldersSettingsService.AreAlternateStreamsVisible)
 					{
 						// Main file is removed, remove connected ADS
-						foreach (var adsItem in filesAndFolders.ToList().Where(x => x is AlternateStreamItem ads && ads.MainStreamPath == matchingItem.ItemPath))
+						foreach (var adsItem in filesAndFolders.ToArray().Where(x => x is AlternateStreamItem ads && ads.MainStreamPath.Equals(matchingItem.ItemPath, StringComparison.OrdinalIgnoreCase)))
 							filesAndFolders.Remove(adsItem);
 					}
 
@@ -5300,6 +5582,93 @@ namespace Files.App.ViewModels
 			}
 
 			return null;
+		}
+
+		public async Task RefreshAlternateStreamsAsync(string streamPath)
+		{
+			if (await SyncAlternateStreamsAsync(streamPath))
+			{
+				await OrderFilesAndFoldersAsync();
+				await ApplyFilesAndFoldersChangesAsync();
+			}
+		}
+
+		private Task<bool> SyncAlternateStreamsAsync(string streamPath)
+		{
+			// Streams are named "<file>:<stream>", a colon before the last separator is the drive colon
+			var separatorIndex = streamPath.LastIndexOf(':');
+			if (separatorIndex <= streamPath.LastIndexOf('\\'))
+				return Task.FromResult(false);
+
+			return SyncAlternateStreamsForFileAsync(streamPath.Substring(0, separatorIndex));
+		}
+
+		private async Task<bool> SyncAlternateStreamsForFileAsync(string mainStreamPath)
+		{
+			if (!UserSettingsService.FoldersSettingsService.AreAlternateStreamsVisible)
+				return false;
+
+			try
+			{
+				await enumFolderSemaphore.WaitAsync(semaphoreCTS.Token);
+			}
+			catch (OperationCanceledException)
+			{
+				return false;
+			}
+
+			try
+			{
+				var items = filesAndFolders.ToArray();
+				var mainItem = items.FirstOrDefault(x => x is not AlternateStreamItem && x.GetRequiredPath().Equals(mainStreamPath, StringComparison.OrdinalIgnoreCase));
+				if (mainItem is null)
+					return false;
+
+				// Opening a stream raises more stream notifications, so only enumerate them
+				var onDisk = Win32Helper.GetAlternateStreams(mainStreamPath)
+					.Select(ads => Win32StorageEnumerator.GetAlternateStream(ads, mainItem))
+					.ToDictionary(x => x.GetRequiredPath(), StringComparer.OrdinalIgnoreCase);
+
+				var anyChanges = false;
+				var resizedItems = new List<(ListedItem Item, ListedItem Current)>();
+
+				foreach (var adsItem in items.OfType<AlternateStreamItem>().Where(x => x.MainStreamPath.Equals(mainStreamPath, StringComparison.OrdinalIgnoreCase)))
+				{
+					if (!onDisk.Remove(adsItem.GetRequiredPath(), out var current))
+					{
+						filesAndFolders.Remove(adsItem);
+						anyChanges = true;
+					}
+					else if (current.FileSizeBytes != adsItem.FileSizeBytes)
+					{
+						resizedItems.Add((adsItem, current));
+					}
+				}
+
+				foreach (var adsItem in onDisk.Values)
+				{
+					filesAndFolders.Add(adsItem);
+					anyChanges = true;
+				}
+
+				if (resizedItems.Count > 0)
+				{
+					await dispatcherQueue.EnqueueOrInvokeAsync(() =>
+					{
+						foreach (var (item, current) in resizedItems)
+						{
+							item.FileSizeBytes = current.FileSizeBytes;
+							item.FileSize = current.FileSize;
+						}
+					});
+				}
+
+				return anyChanges;
+			}
+			finally
+			{
+				enumFolderSemaphore.Release();
+			}
 		}
 
 		public async Task AddSearchResultsToCollectionAsync(ObservableCollection<ListedItem> searchItems, string currentSearchPath)
@@ -5343,6 +5712,10 @@ namespace Files.App.ViewModels
 					SearchIconBitmapImage ??= await UIHelpers.GetSearchIconResource();
 
 				ItemLoadStatusChanged?.Invoke(this, new ItemLoadStatusChangedEventArgs() { Status = ItemLoadStatusChangedEventArgs.ItemLoadStatus.InProgress });
+
+				if (UserSettingsService.GeneralSettingsService.EnableNaturalLanguageSearch &&
+					search.Query is { } query && await NaturalLanguageSearch.TryTranslateToAqsAsync(query, token) is { } aqs)
+					search.Query = $"${aqs}";
 
 				// Stops late ticks from appending after the final apply
 				using var tickCTS = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -5453,7 +5826,6 @@ namespace Files.App.ViewModels
 			CancelLoadAndClearFiles();
 			StopWatchingForLocationRestoration();
 			filterDebounceCS?.Cancel();
-			filterDebounceCS?.Dispose();
 			networkAvailabilityCTS?.Dispose();
 			semaphoreCTS.Cancel();
 			searchCTS?.Cancel();
@@ -5471,7 +5843,6 @@ namespace Files.App.ViewModels
 
 			addFilesCTS.Cancel();
 			loadPropsCTS.Cancel();
-			addFilesCTS.Dispose();
 			loadPropsCTS.Dispose();
 
 			// Cancel but don't dispose: fire-and-forget watcher setup may still read watcherCTS.Token,

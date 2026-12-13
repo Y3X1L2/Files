@@ -49,6 +49,9 @@ namespace Files.App.ViewModels.UserControls
 		private bool _lockFlag;
 		private PointerRoutedEventArgs? _pointerRoutedEventArgs;
 		private CancellationTokenSource _suggestSearchCTS = new();
+		private CancellationTokenSource _pathModeSuggestionsCTS = new();
+		private IReadOnlyList<FolderAliasItem>? _measuredAliases;
+		private double _aliasNameWidth;
 
 		// Events
 
@@ -199,6 +202,11 @@ namespace Files.App.ViewModels.UserControls
 		private Style? _LayoutThemedIcon;
 		public Style? LayoutThemedIcon { get => _LayoutThemedIcon; set => SetProperty(ref _LayoutThemedIcon, value); }
 
+		private bool _IsPathModeSuggestionAutoSelected;
+		public bool IsPathModeSuggestionAutoSelected { get => _IsPathModeSuggestionAutoSelected; set => SetProperty(ref _IsPathModeSuggestionAutoSelected, value); }
+
+		private string? _pendingPathModeInput;
+
 		// SetProperty doesn't seem to properly notify the binding in path bar
 		private string? _PathText;
 		public string? PathText
@@ -219,7 +227,27 @@ namespace Files.App.ViewModels.UserControls
 		public string? OmnibarCommandPaletteModeText { get => _OmnibarCommandPaletteModeText; set => SetProperty(ref _OmnibarCommandPaletteModeText, value); }
 
 		private string? _OmnibarSearchModeText;
-		public string? OmnibarSearchModeText { get => _OmnibarSearchModeText; set => SetProperty(ref _OmnibarSearchModeText, value); }
+		public string? OmnibarSearchModeText
+		{
+			get => _OmnibarSearchModeText;
+			set
+			{
+				if (!SetProperty(ref _OmnibarSearchModeText, value) ||
+					value is null ||
+					!UserSettingsService.GeneralSettingsService.EnableNaturalLanguageSearch ||
+					!NaturalLanguageSearch.IsNaturalLanguageQuery(value))
+					return;
+
+				if (_isNaturalLanguageSearchSupported)
+					NaturalLanguageSearch.Prewarm();
+				else
+					_ = CheckNaturalLanguageSearchSupportAsync();
+			}
+		}
+
+		private bool _isNaturalLanguageSearchSupported;
+		private int _isCheckingNaturalLanguageSearchSupport;
+		public bool IsNaturalLanguageSearchAvailable => _isNaturalLanguageSearchSupported && UserSettingsService.GeneralSettingsService.EnableNaturalLanguageSearch && _InstanceViewModel?.IsPageTypeSettings != true;
 
 		public string OmnibarSearchModePlaceholder => _InstanceViewModel?.IsPageTypeSettings == true
 			? Strings.SearchSettings.GetLocalizedResource()
@@ -248,6 +276,7 @@ namespace Files.App.ViewModels.UserControls
 					value.FolderSettings.PropertyChanged += FolderSettings_PropertyChanged;
 					value.PropertyChanged += InstanceViewModel_PropertyChanged;
 					OnPropertyChanged(nameof(OmnibarSearchModePlaceholder));
+					OnPropertyChanged(nameof(IsNaturalLanguageSearchAvailable));
 				}
 			}
 		}
@@ -257,6 +286,7 @@ namespace Files.App.ViewModels.UserControls
 			if (e.PropertyName is nameof(CurrentInstanceViewModel.IsPageTypeSettings))
 			{
 				OnPropertyChanged(nameof(OmnibarSearchModePlaceholder));
+				OnPropertyChanged(nameof(IsNaturalLanguageSearchAvailable));
 
 				// Suggestion source differs between settings and file search — drop stale items.
 				OmnibarSearchModeSuggestionItems.Clear();
@@ -303,6 +333,39 @@ namespace Files.App.ViewModels.UserControls
 			Commands.DecompressArchiveToChildFolder.PropertyChanged += DecompressCommand_PropertyChanged;
 			AppearanceSettingsService.PropertyChanged += AppearanceSettingsService_PropertyChanged;
 			OngoingTasksViewModel.PropertyChanged += OngoingTasksViewModel_PropertyChanged;
+
+			UserSettingsService.GeneralSettingsService.PropertyChanged += GeneralSettingsService_PropertyChanged;
+
+			_ = CheckNaturalLanguageSearchSupportAsync();
+		}
+
+		private async Task CheckNaturalLanguageSearchSupportAsync()
+		{
+			if (Interlocked.Exchange(ref _isCheckingNaturalLanguageSearchSupport, 1) is 1)
+				return;
+
+			try
+			{
+				var isSupported = await Task.Run(NaturalLanguageSearch.IsAvailable);
+				if (isSupported == _isNaturalLanguageSearchSupported)
+					return;
+
+				await _dispatcherQueue.EnqueueOrInvokeAsync(() =>
+				{
+					_isNaturalLanguageSearchSupported = isSupported;
+					OnPropertyChanged(nameof(IsNaturalLanguageSearchAvailable));
+				});
+			}
+			finally
+			{
+				Volatile.Write(ref _isCheckingNaturalLanguageSearchSupport, 0);
+			}
+		}
+
+		private void GeneralSettingsService_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+		{
+			if (e.PropertyName is nameof(IGeneralSettingsService.EnableNaturalLanguageSearch))
+				OnPropertyChanged(nameof(IsNaturalLanguageSearchAvailable));
 		}
 
 		// Methods
@@ -495,7 +558,8 @@ namespace Files.App.ViewModels.UserControls
 			// Copy be default when dragging from zip
 			else if (storageItems.Any(x =>
 					x.Item is ZipStorageFile ||
-					x.Item is ZipStorageFolder) ||
+					x.Item is ZipStorageFolder ||
+					ZipStorageFolder.IsZipPath(x.Path, false)) ||
 					ZipStorageFolder.IsZipPath(pathBoxItem.Path))
 			{
 				e.DragUIOverride.Caption = string.Format(Strings.CopyToFolderCaptionText.GetLocalizedResource(), pathBoxItem.Title);
@@ -549,7 +613,44 @@ namespace Files.App.ViewModels.UserControls
 			var shellViewModel = shellPage.ShellViewModel
 				?? throw new InvalidOperationException("The current shell page does not have a view model.");
 
+			if (FolderAliasHelpers.HasPrefix(path))
+			{
+				var aliases = FolderAliasHelpers.Aliases;
+				if (FolderAliasHelpers.TryResolve(path, aliases, out var aliasPath))
+					path = aliasPath;
+				else if (aliases.Count is 0 && FolderAliasHelpers.IsAliasQuery(path))
+				{
+					var openSettings = await DialogDisplayHelper.ShowDialogAsync(
+						Strings.FolderAliases.GetLocalizedResource(),
+						Strings.NoFolderAliasesDialogContent.GetLocalizedResource(),
+						Strings.OpenSettings.GetLocalizedResource(),
+						Strings.Cancel.GetLocalizedResource());
+
+					if (openSettings)
+						shellPage.NavigateToSettings(nameof(SettingsPageKind.FoldersPage));
+
+					return openSettings;
+				}
+				else if (FolderAliasHelpers.GetName(path) is { Length: > 0 } name)
+				{
+					await DialogDisplayHelper.ShowDialogAsync(
+						Strings.FolderAliasNotFoundDialogTitle.GetLocalizedResource(),
+						string.Format(Strings.FolderAliasNotFoundDialogContent.GetLocalizedResource(), name));
+
+					return false;
+				}
+				else
+				{
+					await DialogDisplayHelper.ShowDialogAsync(
+						Strings.FolderAliases.GetLocalizedResource(),
+						Strings.FolderAliasNameRequiredDialogContent.GetLocalizedResource());
+
+					return false;
+				}
+			}
+
 			var currentPath = PathComponents.LastOrDefault()?.Path;
+			path = FtpHelpers.ExtractCredentials(path);
 			var isFtp = FtpHelpers.IsFtpPath(path);
 			var normalizedInput = NormalizePathInput(path, isFtp);
 			if (currentPath is not null && currentPath.Equals(normalizedInput, StringComparison.OrdinalIgnoreCase) ||
@@ -579,6 +680,15 @@ namespace Files.App.ViewModels.UserControls
 				SavePathToHistory("Settings");
 				shellPage.NavigateToSettings();
 			}
+			else if (ShellHelpers.TryGetShellPathFromName(normalizedInput, out var shellPath))
+			{
+				if (shellPath.Equals(shellViewModel.WorkingDirectory, StringComparison.OrdinalIgnoreCase) &&
+					!shellViewModel.IsSearchResults)
+					return true;
+
+				SavePathToHistory(shellPath);
+				shellPage.NavigateToPath(shellPath);
+			}
 			else
 			{
 				normalizedInput = StorageFileExtensions.GetResolvedPath(normalizedInput, isFtp);
@@ -596,7 +706,7 @@ namespace Files.App.ViewModels.UserControls
 					var matchingDrive = drivesViewModel.Drives.Cast<DriveItem>().FirstOrDefault(x => PathNormalization.NormalizePath(normalizedInput).StartsWith(
 						PathNormalization.NormalizePath(x.GetRequiredPath()),
 						StringComparison.Ordinal));
-					if (matchingDrive is not null && matchingDrive.Type == Data.Items.DriveType.CDRom && matchingDrive.MaxSpace == ByteSizeLib.ByteSize.FromBytes(0))
+					if (matchingDrive is not null && matchingDrive.Type == DriveType.CDRom && matchingDrive.MaxSpace == ByteSizeLib.ByteSize.FromBytes(0))
 					{
 						var drivePath = matchingDrive.GetRequiredPath();
 						bool ejectButton = await DialogDisplayHelper.ShowDialogAsync(Strings.InsertDiscDialogTitle.GetLocalizedResource(), string.Format(Strings.InsertDiscDialogText.GetLocalizedResource(), drivePath), Strings.InsertDiscDialog_OpenDriveButton.GetLocalizedResource(), Strings.Close.GetLocalizedResource());
@@ -636,8 +746,7 @@ namespace Files.App.ViewModels.UserControls
 							shellPage.CurrentPageType == typeof(HomePage)
 								? Constants.UserEnvironmentPaths.HomePath
 								: shellViewModel.WorkingDirectory;
-						var pathText = PathText
-							?? throw new InvalidOperationException("The navigation path has not been initialized.");
+						var pathText = PathText ?? path;
 
 						if (await LaunchApplicationFromPath(pathText, workingDir))
 							return true;
@@ -696,6 +805,23 @@ namespace Files.App.ViewModels.UserControls
 			OmnibarCurrentSelectedModeName = OmnibarPathModeName;
 			omnibar?.Focus(FocusState.Programmatic);
 			(omnibar ?? throw new InvalidOperationException("The omnibar is not available.")).IsFocused = true;
+		}
+
+		public async Task SwitchToPathModeWithInputAsync(string input)
+		{
+			if (AddressToolbar?.FindDescendant("Omnibar") is not Omnibar omnibar)
+				return;
+
+			_pendingPathModeInput = input;
+			await SwitchToPathMode();
+			omnibar.FocusWithCaretAtEnd();
+		}
+
+		public string? TakePendingPathModeInput()
+		{
+			var input = _pendingPathModeInput;
+			_pendingPathModeInput = null;
+			return input;
 		}
 
 		public void UpdateAdditionalActions()
@@ -758,9 +884,7 @@ namespace Files.App.ViewModels.UserControls
 					flyoutItem.Click += (sender, args) =>
 					{
 						// Navigate to the directory
-						var shellPage = ContentPageContext.ShellPage
-							?? throw new InvalidOperationException("The current shell page is not available.");
-						shellPage.NavigateToPath(childPath);
+						ContentPageContext.ShellPage?.NavigateToPath(childPath);
 					};
 				}
 
@@ -831,6 +955,9 @@ namespace Files.App.ViewModels.UserControls
 
 		private static string NormalizePathInput(string currentInput, bool isFtp)
 		{
+			if (currentInput.StartsWith(CommandLineParser.PowerShellFileSystemPrefix, StringComparison.OrdinalIgnoreCase))
+				currentInput = currentInput[CommandLineParser.PowerShellFileSystemPrefix.Length..];
+
 			if (currentInput.Contains('/') && !isFtp)
 				currentInput = currentInput.Replace('/', '\\');
 
@@ -903,7 +1030,7 @@ namespace Files.App.ViewModels.UserControls
 						var matchingDrive = drivesViewModel.Drives.Cast<DriveItem>().FirstOrDefault(x => PathNormalization.NormalizePath(normalizedInput).StartsWith(
 							PathNormalization.NormalizePath(x.GetRequiredPath()),
 							StringComparison.Ordinal));
-						if (matchingDrive is not null && matchingDrive.Type == Data.Items.DriveType.CDRom && matchingDrive.MaxSpace == ByteSizeLib.ByteSize.FromBytes(0))
+						if (matchingDrive is not null && matchingDrive.Type == DriveType.CDRom && matchingDrive.MaxSpace == ByteSizeLib.ByteSize.FromBytes(0))
 						{
 							var drivePath = matchingDrive.GetRequiredPath();
 							bool ejectButton = await DialogDisplayHelper.ShowDialogAsync(Strings.InsertDiscDialogTitle.GetLocalizedResource(), string.Format(Strings.InsertDiscDialogText.GetLocalizedResource(), drivePath), Strings.InsertDiscDialog_OpenDriveButton.GetLocalizedResource(), Strings.Close.GetLocalizedResource());
@@ -991,8 +1118,37 @@ namespace Files.App.ViewModels.UserControls
 			);
 		}
 
+		private List<OmnibarPathModeSuggestionModel> GetFolderAliasSuggestions(string pathText)
+		{
+			var aliases = FolderAliasHelpers.Aliases;
+			if (aliases.Count is 0)
+				return [new(pathText, Strings.NoFolderAliasesSuggestion.GetLocalizedResource(), IsPlaceholder: true)];
+
+			if (!ReferenceEquals(_measuredAliases, aliases))
+			{
+				_aliasNameWidth = aliases.Max(x => UIHelpers.MeasureTextWidth(x.Name, Microsoft.UI.Text.FontWeights.SemiBold));
+				_measuredAliases = aliases;
+			}
+
+			var matchLength = FolderAliasHelpers.GetQuery(pathText).Length;
+			List<OmnibarPathModeSuggestionModel> suggestions =
+			[
+				.. FolderAliasHelpers.GetMatches(aliases, pathText)
+					.Take(MaxSuggestionsCount)
+					.Select(x => new FolderAliasSuggestionModel(x.Name, x.Path, matchLength, _aliasNameWidth))
+			];
+
+			return suggestions.Count is 0
+				? [new(pathText, Strings.NoMatchingFolderAliasesSuggestion.GetLocalizedResource(), IsPlaceholder: true)]
+				: suggestions;
+		}
+
 		public async Task PopulateOmnibarSuggestionsForPathMode()
 		{
+			_pathModeSuggestionsCTS.Cancel();
+			_pathModeSuggestionsCTS = new CancellationTokenSource();
+			var token = _pathModeSuggestionsCTS.Token;
+
 			var result = await SafetyExtensions.IgnoreExceptions((Func<Task<bool>>)(async () =>
 			{
 				List<OmnibarPathModeSuggestionModel> newSuggestions = [];
@@ -1000,16 +1156,28 @@ namespace Files.App.ViewModels.UserControls
 
 				// If the current input is special, populate navigation history instead.
 				if (string.IsNullOrWhiteSpace(pathText) ||
-					pathText is "Home" or "ReleaseNotes" or "Settings")
+					pathText is "Home" or "ReleaseNotes" or "Settings" ||
+					ShellHelpers.TryGetShellPathFromName(pathText, out _))
 				{
 					// Load previously entered path
 					if (UserSettingsService.GeneralSettingsService.PathHistoryList is { } pathHistoryList)
 					{
-						newSuggestions.AddRange(pathHistoryList.Select(x => new OmnibarPathModeSuggestionModel(x, x)));
+						newSuggestions.AddRange(pathHistoryList.Select(x =>
+						{
+							var name = ShellHelpers.IsSupportedShellPath(x) ? ShellHelpers.GetShellNameFromPath(x) : x;
+							return new OmnibarPathModeSuggestionModel(name, name);
+						}));
 					}
+				}
+				else if (FolderAliasHelpers.IsAliasQuery(pathText))
+				{
+					newSuggestions.AddRange(GetFolderAliasSuggestions(pathText));
 				}
 				else
 				{
+					if (FolderAliasHelpers.HasPrefix(pathText) && FolderAliasHelpers.TryResolve(pathText, FolderAliasHelpers.Aliases, out var aliasPath))
+						pathText = aliasPath;
+
 					var isFtp = FtpHelpers.IsFtpPath(pathText);
 					pathText = NormalizePathInput(pathText, isFtp);
 					var expandedPath = StorageFileExtensions.GetResolvedPath(pathText, isFtp);
@@ -1017,11 +1185,17 @@ namespace Files.App.ViewModels.UserControls
 					var shellViewModel = ContentPageContext.ShellPage?.ShellViewModel
 						?? throw new InvalidOperationException("The current shell page does not have a view model.");
 
-					var folderResult = await shellViewModel.GetFolderWithPathFromPathAsync(folderPath);
+					var folderResult = await shellViewModel.GetFolderWithPathFromPathAsync(folderPath, token);
+					if (token.IsCancellationRequested)
+						return true;
+
 					if (folderResult.Result is not { } folder)
 						return false;
 
 					var currPath = (await folder.GetFoldersWithPathAsync(Path.GetFileName(expandedPath), MaxSuggestionsCount))!;
+					if (token.IsCancellationRequested)
+						return true;
+
 					if (currPath.Count >= MaxSuggestionsCount)
 					{
 						newSuggestions.AddRange(currPath.Select(CreateSuggestion));
@@ -1037,6 +1211,12 @@ namespace Files.App.ViewModels.UserControls
 							PathNormalization.Combine(firstDisplayName, x.Item!.DisplayName))));
 					}
 				}
+
+				// Drop results superseded by a newer input
+				if (token.IsCancellationRequested)
+					return true;
+
+				IsPathModeSuggestionAutoSelected = newSuggestions is [FolderAliasSuggestionModel, ..];
 
 				// If there are no suggestions, show "No suggestions"
 				if (newSuggestions.Count is 0)
@@ -1077,6 +1257,9 @@ namespace Files.App.ViewModels.UserControls
 						else
 							PathModeSuggestionItems.Insert(index, newSuggestions[index]);
 					}
+
+					while (PathModeSuggestionItems.Count > newSuggestions.Count)
+						PathModeSuggestionItems.RemoveAt(PathModeSuggestionItems.Count - 1);
 				}
 
 				return true;
@@ -1085,13 +1268,14 @@ namespace Files.App.ViewModels.UserControls
 					=> new(folder.Path, folder.Item!.DisplayName);
 			}));
 
-			if (!result)
+			if (!result && !token.IsCancellationRequested)
 			{
 				AddNoResultsItem();
 			}
 
 			void AddNoResultsItem()
 			{
+				IsPathModeSuggestionAutoSelected = false;
 				PathModeSuggestionItems.Clear();
 				
 				// Use null-safe access to avoid NullReferenceException during app lifecycle transitions
@@ -1101,7 +1285,8 @@ namespace Files.App.ViewModels.UserControls
 				
 				PathModeSuggestionItems.Add(new(
 					workingDirectory,
-					Strings.NavigationToolbarVisiblePathNoResults.GetLocalizedResource()));
+					Strings.NavigationToolbarVisiblePathNoResults.GetLocalizedResource(),
+					IsPlaceholder: true));
 			}
 		}
 
@@ -1197,6 +1382,8 @@ namespace Files.App.ViewModels.UserControls
 			_suggestSearchCTS = new CancellationTokenSource();
 			var token = _suggestSearchCTS.Token;
 
+			UpdateSearchQuerySuggestion();
+
 			List<SuggestionModel> newSuggestions = [];
 
 			if (string.IsNullOrWhiteSpace(OmnibarSearchModeText))
@@ -1235,7 +1422,7 @@ namespace Files.App.ViewModels.UserControls
 
 			// Remove outdated suggestions
 			var toRemove = OmnibarSearchModeSuggestionItems
-				.Where(existing => !newSuggestions.Any(newItem => newItem.ItemPath == existing.ItemPath))
+				.Where(existing => !existing.IsSearchQuery && !newSuggestions.Any(newItem => newItem.ItemPath == existing.ItemPath))
 				.ToList();
 
 			foreach (var item in toRemove)
@@ -1249,12 +1436,32 @@ namespace Files.App.ViewModels.UserControls
 				OmnibarSearchModeSuggestionItems.Add(item);
 		}
 
+		private void UpdateSearchQuerySuggestion()
+		{
+			var hasQueryItem = OmnibarSearchModeSuggestionItems.FirstOrDefault() is { IsSearchQuery: true };
+			if (string.IsNullOrWhiteSpace(OmnibarSearchModeText))
+			{
+				if (hasQueryItem)
+					OmnibarSearchModeSuggestionItems.RemoveAt(0);
+
+				return;
+			}
+
+			var queryItem = new SuggestionModel(OmnibarSearchModeText, false) { IsSearchQuery = true };
+			if (hasQueryItem)
+				OmnibarSearchModeSuggestionItems[0] = queryItem;
+			else
+				OmnibarSearchModeSuggestionItems.Insert(0, queryItem);
+		}
+
 		private void PopulateOmnibarSuggestionsForSettingsSearch()
 		{
 			OmnibarSearchModeSuggestionItems.Clear();
 
 			if (string.IsNullOrWhiteSpace(OmnibarSearchModeText))
 				return;
+
+			UpdateSearchQuerySuggestion();
 
 			_settingsSearchIndex ??= SettingsSearchIndexer.BuildIndex();
 			var terms = OmnibarSearchModeText.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -1312,6 +1519,7 @@ namespace Files.App.ViewModels.UserControls
 			_isDisposed = true;
 			_suggestSearchCTS.Cancel();
 			_suggestSearchCTS.Dispose();
+			_pathModeSuggestionsCTS.Cancel();
 			_dragOverTimer?.Stop();
 			_dragOverTimer = null;
 			InstanceViewModel = null!;
@@ -1323,6 +1531,7 @@ namespace Files.App.ViewModels.UserControls
 			Commands.DecompressArchiveHereSmart.PropertyChanged -= DecompressCommand_PropertyChanged;
 			Commands.DecompressArchiveToChildFolder.PropertyChanged -= DecompressCommand_PropertyChanged;
 			AppearanceSettingsService.PropertyChanged -= AppearanceSettingsService_PropertyChanged;
+			UserSettingsService.GeneralSettingsService.PropertyChanged -= GeneralSettingsService_PropertyChanged;
 			OngoingTasksViewModel.PropertyChanged -= OngoingTasksViewModel_PropertyChanged;
 		}
 	}

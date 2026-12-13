@@ -260,7 +260,7 @@ namespace Files.App.Views.Layouts
 				{
 					var folderSettings = FolderSettings
 						?? throw new InvalidOperationException("The layout does not have folder settings.");
-					var orderedItems = SortingHelper.OrderFileList(currentItems, folderSettings.DirectorySortOption, folderSettings.DirectorySortDirection, folderSettings.SortDirectoriesAlongsideFiles, folderSettings.SortFilesFirst).ToList();
+					var orderedItems = SortingHelper.OrderFileList(currentItems, folderSettings.DirectorySortOption, folderSettings.DirectorySortDirection, folderSettings.SortDirectoriesAlongsideFiles, folderSettings.SortFilesFirst, folderSettings.DirectorySortPropertyId).ToList();
 					selectedItems = orderedItems;
 					currentItems = orderedItems;
 					isSelectedItemsSorted = true;
@@ -509,6 +509,10 @@ namespace Files.App.Views.Layouts
 					?? throw new InvalidOperationException("The shell page does not have a working directory.");
 				var layoutType = folderSettings.GetLayoutType(workingDirectory);
 
+				// Columns layout is not supported for search results
+				if (navigationArguments?.IsSearchResultPage is true && layoutType == typeof(ColumnsLayoutPage))
+					layoutType = typeof(DetailsLayoutPage);
+
 				if (layoutType != parentShellPage.CurrentPageType)
 				{
 					var args = navigationArguments
@@ -589,6 +593,7 @@ namespace Files.App.Views.Layouts
 
 			if (!args.IsSearchResultPage)
 			{
+				_ = ShellPropertyCatalog.GetAsync();
 				if (!await LoadFolderAsync(args, parentShellPage, shellViewModel, folderSettings))
 					return;
 			}
@@ -616,10 +621,11 @@ namespace Files.App.Views.Layouts
 				parentShellPage.InstanceViewModel.IsPageTypeReleaseNotes = false;
 				parentShellPage.InstanceViewModel.IsPageTypeSettings = false;
 
+				var displayName = App.LibraryManager.TryGetLibrary(searchPath, out var lib) ? lib.Text : searchPath;
+				await parentShellPage.UpdatePathUIToWorkingDirectoryAsync(null, string.Format(Strings.SearchPagePathBoxOverrideText.GetLocalizedResource(), args.SearchQuery, displayName));
+
 				if (!args.IsLayoutSwitch)
 				{
-					var displayName = App.LibraryManager.TryGetLibrary(searchPath, out var lib) ? lib.Text : searchPath;
-					await parentShellPage.UpdatePathUIToWorkingDirectoryAsync(null, string.Format(Strings.SearchPagePathBoxOverrideText.GetLocalizedResource(), args.SearchQuery, displayName));
 					var searchInstance = new Utils.Storage.FolderSearch
 					{
 						Query = args.SearchQuery,
@@ -643,11 +649,9 @@ namespace Files.App.Views.Layouts
 			BaseContextMenuFlyout.Opening += BaseContextFlyout_Opening;
 
 			// On the page so it covers item rows and the empty background; handledEventsToo so it still runs after
-			// the built-in flyout handling. The hosts pull the captured point when the menu opens.
+			// the built-in flyout handling. The menus open at the captured point once built.
 			contextRequestedHandler = OnContextRequestedForPlacement;
 			AddHandler(UIElement.ContextRequestedEvent, contextRequestedHandler, true);
-			ItemContextFlyoutHost.InvocationPointProvider = () => contextInvocationValid ? (this, contextInvocationPosition) : null;
-			BaseContextFlyoutHost.InvocationPointProvider = () => contextInvocationValid ? (this, contextInvocationPosition) : null;
 		}
 
 		private async Task<bool> LoadFolderAsync(NavigationArguments args, IShellPage parentShellPage,
@@ -748,6 +752,7 @@ namespace Files.App.Views.Layouts
 			return parentShellPage;
 		}
 
+		// Renewed by every request, so a menu still loading for an earlier one can't open over it
 		private CancellationToken RenewShellMenuToken()
 		{
 			shellContextMenuItemCancellationToken?.Cancel();
@@ -755,19 +760,32 @@ namespace Files.App.Views.Layouts
 			return shellContextMenuItemCancellationToken.Token;
 		}
 
-		[DynamicWindowsRuntimeCast(typeof(MenuFlyout))]
-		private async void ItemContextFlyout_Opening(object? sender, object e)
+		private void ItemContextFlyout_Opening(object? sender, object e)
+		{
+			if (ItemContextFlyoutHost.CancelOpening() is { } target)
+			{
+				var cancellationToken = RenewShellMenuToken();
+				_ = DispatcherQueue.EnqueueDeferredAsync(() => OpenItemContextFlyoutAsync(target, cancellationToken));
+			}
+		}
+
+		private async Task OpenItemContextFlyoutAsync(FrameworkElement target, CancellationToken cancellationToken)
 		{
 			try
 			{
+				var position = GetInvocationPosition(target);
 				var parentShellPage = await EnsurePageIsCurrentAsync();
+
+				if (cancellationToken.IsCancellationRequested)
+					return;
+
 				var shellViewModel = parentShellPage.GetRequiredShellViewModel();
 				var commandsViewModel = CommandsViewModel
 					?? throw new InvalidOperationException("The layout commands are not initialized.");
 				var instanceViewModel = parentShellPage.InstanceViewModel;
 
 				// Workaround for item sometimes not getting selected
-				if (!IsItemSelected && (sender as MenuFlyout)?.Target is SelectorItem { Content: ListedItem li })
+				if (!IsItemSelected && target is SelectorItem { Content: ListedItem li })
 					ItemManipulationModel.SetSelectedItem(li);
 
 				if (!IsItemSelected)
@@ -792,15 +810,15 @@ namespace Files.App.Views.Layouts
 					host.Items.Add(BuildEditTagsSubItem(selectedItems));
 				}
 
-				// Shell extensions. Open with / Send to belong in the MAIN menu (they replace placeholders there);
-				// the rest go under a single "Show more options" submenu (Win11) or inline (Win10) per the setting.
+				// Shell extensions. Open with / Send to and packaged app commands belong in the MAIN menu; the rest go
+				// under "Show more options".
 				if (!instanceViewModel.IsPageTypeZipFolder && !instanceViewModel.IsPageTypeFtp)
 				{
-					var token = RenewShellMenuToken();
+					var token = host.BeginShellMenuLoad(cancellationToken);
 
-					// Pre-add "Show more options" (with the synchronously-known built-in overflow items) BEFORE the
-					// async shell fetch so its placeholder shows while the extensions load.
-					var (moreOptions, moreSeparator) = host.AddShowMoreOptionsIfEnabled(items);
+					// Pre-add "Show more options" (with the synchronously-known built-in overflow items) so filling it
+					// with the classic shell items never resizes the menu.
+					var (moreOptions, moreSeparator) = host.AddShowMoreOptions(items);
 
 					// Open with / Send to: swap the leaf placeholders for their submenus synchronously (before the
 					// menu renders) so the main menu does not reflow when the shell sub-items load - only the submenu
@@ -810,34 +828,36 @@ namespace Files.App.Views.Layouts
 						? host.SwapLeafForSubMenu("SendTo", "SendToOverflow", null, null)
 						: null;
 
-					// Place the primary row BEFORE the menu renders so it does not jump on an upward open.
-					host.ResolvePlacement();
+					var shellMenu = await host.WaitForShellMenuAsync(ContentPageContextFlyoutFactory.GetItemContextShellCommandsAsync(
+						shellViewModel.WorkingDirectory, selectedItems, shiftPressed, false, token), target, position, token);
 
-					var shellMenuItems = await ContentPageContextFlyoutFactory.GetItemContextShellCommandsAsync(
-						shellViewModel.WorkingDirectory, selectedItems, shiftPressed, false, token);
-
-					if (token.IsCancellationRequested)
+					if (!host.AttachShellMenu(shellMenu, token))
 						return;
 
-					var openWithModel = shellMenuItems.FirstOrDefault(x => x.Tag is Win32ContextMenuItem { CommandString: "openas" });
-					var sendToModel = shellMenuItems.FirstOrDefault(x => x.Tag is Win32ContextMenuItem { CommandString: "sendto" });
+					host.AddModernShellModels(shellMenu.ModernItems, moreOptions, moreSeparator);
+					host.Show(target, position);
+					await host.LoadClassicShellModelsAsync(shellMenu, moreOptions, token, shellMenuItems =>
+					{
+						var openWithModel = shellMenuItems.FirstOrDefault(x => x.Tag is Win32ContextMenuItem { CommandString: "openas" });
+						var sendToModel = shellMenuItems.FirstOrDefault(x => x.Tag is Win32ContextMenuItem { CommandString: "sendto" });
 
-					// BitLocker: replace the placeholders with whichever entries the shell offers (drives)
-					host.ApplyBitLockerModels(shellMenuItems, moreOptions, moreSeparator);
+						// BitLocker: replace the placeholders with whichever entries the shell offers (drives)
+						host.ApplyBitLockerModels(shellMenuItems, moreOptions, moreSeparator);
 
-					// Fill the swapped-in submenus off the open path; revert to the leaf form when the shell
-					// offers no such entry.
-					FastContextFlyout.FillOrRevert(openWithSwap, openWithModel, ShellContextFlyoutFactory.GetOpenWithItems);
-					FastContextFlyout.FillOrRevert(sendToSwap, sendToModel, ShellContextFlyoutFactory.GetSendToItems);
+						// Fill the swapped-in submenus off the open path; revert to the leaf form when the shell
+						// offers no such entry.
+						FastContextFlyout.FillOrRevert(openWithSwap, openWithModel, ShellContextFlyoutFactory.GetOpenWithItems);
+						FastContextFlyout.FillOrRevert(sendToSwap, sendToModel, ShellContextFlyoutFactory.GetSendToItems);
 
-					var shellModelsFiltered = shellMenuItems
-						.Where(x => x != openWithModel && x != sendToModel)
-						.ToList();
-					host.AddShellModels(shellModelsFiltered, shiftPressed, moreOptions, moreSeparator);
+						var shellModelsFiltered = shellMenuItems
+							.Where(x => x != openWithModel && x != sendToModel)
+							.ToList();
+						host.AddShellModels(shellModelsFiltered, moreOptions, moreSeparator);
+					});
 				}
 				else
 				{
-					host.ResolvePlacement();
+					host.Show(target, position);
 				}
 
 				host.FinalizePrimaryRowPosition();
@@ -847,6 +867,9 @@ namespace Files.App.Views.Layouts
 				Debug.WriteLine(error);
 			}
 		}
+
+		private Point? GetInvocationPosition(FrameworkElement target)
+			=> contextInvocationValid ? TransformToVisual(target).TransformPoint(contextInvocationPosition) : null;
 
 		[DynamicWindowsRuntimeCast(typeof(Style))]
 		[DynamicWindowsRuntimeCast(typeof(Geometry))]
@@ -1018,8 +1041,6 @@ namespace Files.App.Views.Layouts
 				RemoveHandler(UIElement.ContextRequestedEvent, contextRequestedHandler);
 				contextRequestedHandler = null;
 			}
-			ItemContextFlyoutHost.InvocationPointProvider = null;
-			BaseContextFlyoutHost.InvocationPointProvider = null;
 
 			var parameter = e.Parameter as NavigationArguments;
 			if (parameter is not null && !parameter.IsLayoutSwitch)
@@ -1029,11 +1050,25 @@ namespace Files.App.Views.Layouts
 			}
 		}
 
-		private async void BaseContextFlyout_Opening(object? sender, object e)
+		private void BaseContextFlyout_Opening(object? sender, object e)
+		{
+			if (BaseContextFlyoutHost.CancelOpening() is { } target)
+			{
+				var cancellationToken = RenewShellMenuToken();
+				_ = DispatcherQueue.EnqueueDeferredAsync(() => OpenBaseContextFlyoutAsync(target, cancellationToken));
+			}
+		}
+
+		private async Task OpenBaseContextFlyoutAsync(FrameworkElement target, CancellationToken cancellationToken)
 		{
 			try
 			{
+				var position = GetInvocationPosition(target);
 				var parentShellPage = await EnsurePageIsCurrentAsync();
+
+				if (cancellationToken.IsCancellationRequested)
+					return;
+
 				var shellViewModel = parentShellPage.GetRequiredShellViewModel();
 				var commandsViewModel = CommandsViewModel
 					?? throw new InvalidOperationException("The layout commands are not initialized.");
@@ -1050,30 +1085,33 @@ namespace Files.App.Views.Layouts
 
 				if (!instanceViewModel.IsPageTypeSearchResults && !instanceViewModel.IsPageTypeZipFolder && !instanceViewModel.IsPageTypeFtp)
 				{
-					var token = RenewShellMenuToken();
+					var token = host.BeginShellMenuLoad(cancellationToken);
 
-					// Pre-add "Show more options" (with the synchronously-known built-in overflow items) BEFORE the
-					// async shell fetch so its placeholder shows while the extensions load.
-					var (moreOptions, moreSeparator) = host.AddShowMoreOptionsIfEnabled(items);
+					// Pre-add "Show more options" (with the synchronously-known built-in overflow items) so filling it
+					// with the classic shell items never resizes the menu.
+					var (moreOptions, moreSeparator) = host.AddShowMoreOptions(items);
 
-					host.ResolvePlacement();
-
-					var shellMenuItems = await ContentPageContextFlyoutFactory.GetItemContextShellCommandsAsync(workingDir: shellViewModel.WorkingDirectory, selectedItems: [], shiftPressed: shiftPressed, showOpenMenu: false, token);
-					if (token.IsCancellationRequested)
+					var shellMenu = await host.WaitForShellMenuAsync(ContentPageContextFlyoutFactory.GetItemContextShellCommandsAsync(workingDir: shellViewModel.WorkingDirectory, selectedItems: [], shiftPressed: shiftPressed, showOpenMenu: false, token), target, position, token);
+					if (!host.AttachShellMenu(shellMenu, token))
 						return;
 
-					// BitLocker: replace the placeholders with whichever entries the shell offers (drives)
-					host.ApplyBitLockerModels(shellMenuItems, moreOptions, moreSeparator);
+					host.AddModernShellModels(shellMenu.ModernItems, moreOptions, moreSeparator);
+					host.Show(target, position);
+					await host.LoadClassicShellModelsAsync(shellMenu, moreOptions, token, shellMenuItems =>
+					{
+						// BitLocker: replace the placeholders with whichever entries the shell offers (drives)
+						host.ApplyBitLockerModels(shellMenuItems, moreOptions, moreSeparator);
 
-					// The background menu has no Open with / Send to entries - drop them from the shell list
-					var shellModelsFiltered = shellMenuItems
-						.Where(x => x.Tag is not Win32ContextMenuItem { CommandString: "openas" or "sendto" })
-						.ToList();
-					host.AddShellModels(shellModelsFiltered, shiftPressed, moreOptions, moreSeparator);
+						// The background menu has no Open with / Send to entries - drop them from the shell list
+						var shellModelsFiltered = shellMenuItems
+							.Where(x => x.Tag is not Win32ContextMenuItem { CommandString: "openas" or "sendto" })
+							.ToList();
+						host.AddShellModels(shellModelsFiltered, moreOptions, moreSeparator);
+					});
 				}
 				else
 				{
-					host.ResolvePlacement();
+					host.Show(target, position);
 				}
 
 				host.FinalizePrimaryRowPosition();
@@ -1093,7 +1131,7 @@ namespace Files.App.Views.Layouts
 			var isSizeKnown = !items.Any(item => !item.HasKnownFileSize);
 			if (isSizeKnown)
 			{
-				decimal size = items.Sum(item => item.FileSizeBytes);
+				decimal size = items.Sum(item => (decimal)item.FileSizeBytes);
 				SelectedItemsPropertiesViewModel.ItemSizeBytes = size;
 				SelectedItemsPropertiesViewModel.ItemSize = size.ToSizeString();
 			}
@@ -1130,10 +1168,12 @@ namespace Files.App.Views.Layouts
 
 				var itemList = e.Items.OfType<ListedItem>().ToList();
 				var firstItem = itemList.FirstOrDefault();
-				var sortedItems = SortingHelper.OrderFileList(itemList, folderSettings.DirectorySortOption, folderSettings.DirectorySortDirection, folderSettings.SortDirectoriesAlongsideFiles, folderSettings.SortFilesFirst).ToList();
+				var sortedItems = SortingHelper.OrderFileList(itemList, folderSettings.DirectorySortOption, folderSettings.DirectorySortDirection, folderSettings.SortDirectoriesAlongsideFiles, folderSettings.SortFilesFirst, folderSettings.DirectorySortPropertyId).ToList();
 				var orderedItems = sortedItems.SkipWhile(x => x != firstItem).Concat(sortedItems.TakeWhile(x => x != firstItem)).ToList();
 
-				var shellItemList = SafetyExtensions.IgnoreExceptions(() => orderedItems.Select(item => new ShellItem(item.GetRequiredPath())).ToArray());
+				var shellItemList = SafetyExtensions.IgnoreExceptions(() => orderedItems.Select(item => new ShellItem(item.IsRecycleBinItem
+					? ShellPath.GetRecycleBinParsingName(item.GetRequiredPath())
+					: item.GetRequiredPath())).ToArray());
 				try
 				{
 					if (shellItemList?[0].FileSystemPath is not null && !instanceViewModel.IsPageTypeSearchResults)
@@ -1515,16 +1555,34 @@ namespace Files.App.Views.Layouts
 				if (!listedItem.ItemPropertiesInitialized)
 				{
 					uint callbackPhase = 3;
-					args.RegisterUpdateCallback(callbackPhase, async (s, c) =>
+					args.RegisterUpdateCallback(callbackPhase, (s, c) => EnqueueItemLoad(container, listedItem, shellViewModel =>
 					{
 						// Rows realized mid-scroll are mostly flung past before the gesture ends; the settle pass loads the ones still visible
-						if (shellViewModel.IsScrollInFlight)
-							return;
+						if (shellViewModel.IsScrollInFlight || listedItem.ItemPropertiesInitialized)
+							return Task.CompletedTask;
 
-						await LoadItemExtendedPropertiesAsync(listedItem, shellViewModel);
-					});
+						return LoadItemExtendedPropertiesAsync(listedItem, shellViewModel);
+					}));
 				}
 			}
+		}
+
+		private void EnqueueItemLoad(SelectorItem container, ListedItem item, Func<ShellViewModel, Task> load)
+		{
+			if (ParentShellPageInstance?.ShellViewModel is not { } shellViewModel)
+				return;
+
+			// Always enqueue: loaders can pump COM messages and must run after container realization returns.
+			DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+			{
+				_ = SafetyExtensions.IgnoreExceptions(async () =>
+				{
+					if (ParentShellPageInstance?.ShellViewModel != shellViewModel || !ReferenceEquals(ItemsControl.ItemFromContainer(container), item))
+						return;
+
+					await load(shellViewModel);
+				}, App.Logger);
+			});
 		}
 
 		[DynamicWindowsRuntimeCast(typeof(FrameworkElement))]

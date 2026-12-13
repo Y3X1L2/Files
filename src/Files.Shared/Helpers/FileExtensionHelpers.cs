@@ -28,6 +28,21 @@ namespace Files.Shared.Helpers
 		}.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
 		/// <summary>
+		/// Gets the extensions of picture files, including formats Files can't preview, for telling what a folder mostly contains.
+		/// </summary>
+		public static IReadOnlyList<string> PictureExtensions { get; } = new[] { ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".heic", ".heif", ".avif", ".jxl", ".raw", ".dng" };
+
+		/// <summary>
+		/// Gets the extensions of video files, for telling what a folder mostly contains.
+		/// </summary>
+		public static IReadOnlyList<string> VideoExtensions { get; } = new[] { ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".webm", ".m4v", ".mpg", ".mpeg", ".3gp" };
+
+		/// <summary>
+		/// Gets the extensions of audio files, for telling what a folder mostly contains.
+		/// </summary>
+		public static IReadOnlyList<string> AudioExtensions { get; } = new[] { ".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".alac", ".aiff" };
+
+		/// <summary>
 		/// Check if the file extension matches one of the specified extensions.
 		/// </summary>
 		/// <param name="filePathToCheck">Path or name or extension of the file to check.</param>
@@ -131,6 +146,9 @@ namespace Files.Shared.Helpers
 			return HasExtension(fileExtensionToCheck, ".zip", ".msix", ".appx", ".msixbundle", ".appxbundle", ".7z", ".rar", ".tar", ".mcpack", ".mcworld", ".mrpack", ".jar", ".gz", ".lzh");
 		}
 
+		// Only extensions we want to browse
+		private static readonly string[] _browsableZipExtensions = [".zip", ".7z", ".rar", ".tar", ".gz", ".lzh", ".mrpack", ".jar"];
+
 		public static bool IsBrowsableZipFile(string? filePath, [NotNullWhen(true)] out string? ext)
 		{
 			if (string.IsNullOrWhiteSpace(filePath))
@@ -140,9 +158,7 @@ namespace Files.Shared.Helpers
 				return false;
 			}
 
-			// Only extensions we want to browse
-			ext = new[] { ".zip", ".7z", ".rar", ".tar", ".gz", ".lzh", ".mrpack", ".jar" }
-				.FirstOrDefault(x => filePath.Contains(x, StringComparison.OrdinalIgnoreCase));
+			ext = Array.Find(_browsableZipExtensions, x => filePath.EndsWith(x, StringComparison.OrdinalIgnoreCase));
 
 			return ext is not null;
 		}
@@ -377,7 +393,7 @@ namespace Files.Shared.Helpers
 		/// <returns><c>true</c> if the fileExtensionToCheck can be image-previewed; otherwise, <c>false</c>.</returns>
 		public static bool IsImagePreviewFile(string? fileExtensionToCheck)
 		{
-			return HasExtension(fileExtensionToCheck, ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".ico", ".webp", ".jxr");
+			return HasExtension(fileExtensionToCheck, ".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".bmp", ".dib", ".gif", ".tiff", ".tif", ".ico", ".webp", ".jxr", ".wdp");
 		}
 	}
 }

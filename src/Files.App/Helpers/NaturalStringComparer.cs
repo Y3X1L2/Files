@@ -199,6 +199,9 @@ namespace Files.App.Helpers
 
 						continue;
 					}
+					// Some cultures order CJK before Latin, unlike File Explorer
+					if (IsCjk(x[i]) != IsCjk(y[i]))
+						return IsCjk(x[i]) ? 1 : -1;
 
 					var charCompareResult = x.Slice(i, 1).CompareTo(y.Slice(i, 1), stringComparison);
 					if (charCompareResult != 0) return charCompareResult;
@@ -214,6 +217,8 @@ namespace Files.App.Helpers
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			private static bool IsLetterOrDigitFast(char c)
 				=> char.IsAsciiLetterOrDigit(c) || (c > 0x7F && char.IsLetterOrDigit(c));
+			private static bool IsCjk(char c)
+				=> c is (>= '\u3040' and <= '\u312F') or (>= '\u3400' and <= '\u9FFF') or (>= '\uAC00' and <= '\uD7A3');
 
 			private static int GetExtensionPosition(ReadOnlySpan<char> text)
 			{

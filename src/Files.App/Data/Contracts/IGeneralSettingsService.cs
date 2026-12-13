@@ -206,11 +206,6 @@ namespace Files.App.Data.Contracts
 		bool IsFileTagsSectionExpanded { get; set; }
 
 		/// <summary>
-		/// Gets or sets a value indicating whether or not to move shell extensions into a sub menu.
-		/// </summary>
-		bool MoveShellExtensionsToSubMenu { get; set; }
-
-		/// <summary>
 		/// Gets or sets a value indicating whether or not to show the edit tags menu.
 		/// </summary>
 		bool ShowEditTagsMenu { get; set; }
@@ -283,7 +278,12 @@ namespace Files.App.Data.Contracts
 		/// <summary>
 		/// Gets or sets a value indicating whether or not to leave app running in the background.
 		/// </summary>
-		bool LeaveAppRunning { get; set; }
+		bool CloseToBackground { get; set; }
+
+		/// <summary>
+		/// Gets or sets a value indicating whether or not to translate natural language searches into filters.
+		/// </summary>
+		bool EnableNaturalLanguageSearch { get; set; }
 
 		/// <summary>
 		/// Gets or sets a value indicating whether or not to show Files in the system tray.

@@ -9,7 +9,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.Windows.AppLifecycle;
-using System.Runtime;
 using Windows.ApplicationModel;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
@@ -23,13 +22,12 @@ namespace Files.App
 	/// </summary>
 	public partial class App : Application
 	{
-		public static SystemTrayIcon? SystemTrayIcon { get; private set; }
-
 		public static TaskCompletionSource? SplashScreenLoadingTCS { get; private set; }
 		public static string? OutputPath { get; set; }
 
 		private static FlyoutBase? _LastOpenedFlyout;
 		private static bool _isWindowTeardownCompleted;
+		private static bool _isWindowClosing;
 		public static FlyoutBase? LastOpenedFlyout
 		{
 			set
@@ -73,71 +71,53 @@ namespace Files.App
 		protected override void OnLaunched(LaunchActivatedEventArgs e)
 		{
 			UiDispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+			_ = ServerSession;
 
 			// Constructed on the UI thread: the ctor subscribes the UI-thread-only Clipboard.ContentChanged
 			AppModel = new AppModel();
 
-			_ = ActivateAsync();
+			_ = SafetyExtensions.WrapAsync(ActivateAsync, (_, ex) =>
+			{
+				AppLifecycleHelper.HandleAppUnhandledException(ex, true, "App.OnLaunched");
+				return Task.CompletedTask;
+			});
 
 			async Task ActivateAsync()
 			{
-				// Build the DI container off-thread while the window initializes
-				var appModel = AppModel;
-				Task commandsWarmupTask = Task.CompletedTask;
-				var servicesTask = Task.Run(() =>
-				{
-					try
-					{
-						var provider = AppLifecycleHelper.ConfigureHost(appModel);
-
-						// Configure Ioc here so Ioc.Default-dependent constructions warm off-thread too
-						Ioc.Default.ConfigureServices(provider);
-
-						// Load the appearance settings needed for the first frame off the UI thread.
-						_ = provider.GetRequiredService<IGeneralSettingsService>().LeaveAppRunning;
-						var appearanceSettings = provider.GetRequiredService<IAppearanceSettingsService>();
-						_ = appearanceSettings.AppThemeMode;
-						_ = appearanceSettings.AppThemeBackdropMaterial;
-
-						// Commands are needed for the main page, not for the initial window and backdrop.
-						commandsWarmupTask = Task.Run(() =>
-						{
-							var previousPriority = Thread.CurrentThread.Priority;
-							Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
-							try
-							{
-								// Action and context constructors access these statics.
-								QuickAccessManager = provider.GetRequiredService<QuickAccessManager>();
-								HistoryWrapper = provider.GetRequiredService<StorageHistoryWrapper>();
-								FileTagsManager = provider.GetRequiredService<FileTagsManager>();
-								LibraryManager = provider.GetRequiredService<LibraryManager>();
-
-								_ = provider.GetRequiredService<ICommandManager>();
-							}
-							catch (Exception)
-							{
-								// UI-thread-only constructors run on first use instead.
-							}
-							finally
-							{
-								Thread.CurrentThread.Priority = previousPriority;
-							}
-						});
-
-						return provider;
-					}
-					catch (Exception)
-					{
-						// A UI-thread-only service ctor failed off-thread; rebuilt on the UI thread below
-						return null;
-					}
-				});
-
-				// Get AppActivationArguments
+				var startup = Stopwatch.StartNew();
 				var appActivationArguments = Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent().GetActivatedEventArgs();
 				var isStartupTask = appActivationArguments.Data is Windows.ApplicationModel.Activation.IStartupTaskActivatedEventArgs;
 
-				// IsDynamicCodeSupported is false on Native AOT, where startup is fast enough to skip the splash screen
+				// Build the DI container off-thread while the window initializes
+				var appModel = AppModel;
+				var servicesTask = Task.Run(() =>
+				{
+					var provider = AppLifecycleHelper.ConfigureHost(appModel);
+
+					// Configure Ioc here so Ioc.Default-dependent constructions warm off-thread too.
+					Ioc.Default.ConfigureServices(provider);
+					Logger = provider.GetRequiredService<ILogger<App>>();
+
+					try
+					{
+						_ = provider.GetRequiredService<IFileTagsSettingsService>();
+
+						// Load the appearance settings needed for the first frame off the UI thread.
+						if (isStartupTask && provider.GetRequiredService<IGeneralSettingsService>().CloseToBackground)
+							return provider;
+						var appearanceSettings = provider.GetRequiredService<IAppearanceSettingsService>();
+						_ = appearanceSettings.AppThemeMode;
+						_ = appearanceSettings.AppThemeBackdropMaterial;
+					}
+					catch (Exception ex)
+					{
+						// Retry UI-thread-only constructors using the same provider on first use.
+						Logger.LogWarning(ex, "Could not warm up settings in the background.");
+					}
+					return provider;
+				});
+
+				// Native AOT opens the main page directly; JIT builds retain the splash screen.
 				var showSplashScreen = System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported;
 
 				if (!isStartupTask)
@@ -146,91 +126,75 @@ namespace Files.App
 					_ = MainWindow.Instance;
 				}
 
-				// Configure the DI (dependency injection) container
 				var serviceProvider = await servicesTask;
-				if (serviceProvider is null)
-				{
-					serviceProvider = AppLifecycleHelper.ConfigureHost(appModel);
-					Ioc.Default.ConfigureServices(serviceProvider);
-				}
 
 				var userSettingsService = Ioc.Default.GetRequiredService<IUserSettingsService>();
-				var isLeaveAppRunning = userSettingsService.GeneralSettingsService.LeaveAppRunning;
-
-				if (!isStartupTask || !isLeaveAppRunning)
+				var serverInitialization = SafetyExtensions.IgnoreExceptions(async () =>
 				{
-					if (showSplashScreen)
-					{
-						SplashScreenLoadingTCS = new TaskCompletionSource();
-						MainWindow.Instance.ShowSplashScreen();
-					}
-
-					if (!await MainWindow.Instance.ActivateWithBackdropAsync())
-						return;
+					await ServerSession;
+					await Server.AppService.InitializeAsync();
+				}, Logger);
+				if (isStartupTask && userSettingsService.GeneralSettingsService.CloseToBackground)
+				{
+					await serverInitialization;
+					StopServerSession();
+					Exit();
+					return;
 				}
 
-				await commandsWarmupTask;
+				// WinRT thumbnails can initialize the same Shell cache outside our icon helpers.
+				await STATask.RunPooled(WindowsStorableHelpers.InitializeShellImageList, Logger);
 
-				// Configure Sentry
-				if (AppLifecycleHelper.AppEnvironment is not AppEnvironment.Dev)
-					AppLifecycleHelper.ConfigureSentry();
+				if (isStartupTask)
+					Program.RegisterCurrentInstance();
 
 				// TODO: Replace with DI
 				QuickAccessManager = Ioc.Default.GetRequiredService<QuickAccessManager>();
 				HistoryWrapper = Ioc.Default.GetRequiredService<StorageHistoryWrapper>();
 				FileTagsManager = Ioc.Default.GetRequiredService<FileTagsManager>();
 				LibraryManager = Ioc.Default.GetRequiredService<LibraryManager>();
-				Logger = Ioc.Default.GetRequiredService<ILogger<App>>();
 				AppModel = Ioc.Default.GetRequiredService<AppModel>();
 
-				// Hook events for the window
 				MainWindow.Instance.Closed += Window_Closed;
 				MainWindow.Instance.Activated += Window_Activated;
 
-				Logger.LogInformation($"App launched. Launch args type: {appActivationArguments.Data.GetType().Name}");
-
-				if (!(isStartupTask && isLeaveAppRunning))
+				if (showSplashScreen)
 				{
-					if (SplashScreenLoadingTCS is not null)
-					{
-						// Wait for the UI to update
-						await SplashScreenLoadingTCS.Task.WithTimeoutAsync(TimeSpan.FromMilliseconds(500));
-						SplashScreenLoadingTCS = null;
-					}
-
-					// Deferred so the first frame renders first
-					MainWindow.Instance.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-					{
-						SystemTrayIcon = new SystemTrayIcon();
-						if (userSettingsService.GeneralSettingsService.ShowSystemTrayIcon)
-							SystemTrayIcon.Show();
-					});
-
-					_ = MainWindow.Instance.InitializeApplicationAsync(appActivationArguments.Data);
+					SplashScreenLoadingTCS = new TaskCompletionSource();
+					MainWindow.Instance.ShowSplashScreen();
 				}
 				else
 				{
-					// Create a system tray icon
-					SystemTrayIcon = new SystemTrayIcon();
-					if (userSettingsService.GeneralSettingsService.ShowSystemTrayIcon)
-						SystemTrayIcon.Show();
-
-					// Sleep current instance
-					var pool = new Semaphore(0, 1, $"Files-{AppLifecycleHelper.AppEnvironment}-Instance");
-					Program.Pool = pool;
-
-					var cts = new CancellationTokenSource();
-					TryEmptyWorkingSetWhenIdle(cts.Token);
-
-					await WaitOneAsync(pool);
-
-					cts.Cancel();
-					// Resume the instance; a rapid close-reopen-close may have already replaced the semaphore
-					pool.Dispose();
-					if (ReferenceEquals(Program.Pool, pool))
-						Program.Pool = null;
+					MainWindow.Instance.ShowMainPage();
 				}
 
+				if (!await MainWindow.Instance.ActivateWithBackdropAsync())
+					return;
+
+				Logger.LogInformation("Startup: initial content rendered after {Elapsed} ms", startup.ElapsedMilliseconds);
+				_ = serviceProvider.GetRequiredService<ICommandManager>();
+
+				var telemetryInitialization = AppLifecycleHelper.AppEnvironment is AppEnvironment.Dev
+					? Task.CompletedTask
+					: Task.Run(AppLifecycleHelper.ConfigureSentry);
+
+
+				Logger.LogInformation($"App launched. Launch args type: {appActivationArguments.Data.GetType().Name}");
+
+				if (SplashScreenLoadingTCS is not null)
+				{
+					await SplashScreenLoadingTCS.Task.WithTimeoutAsync(TimeSpan.FromMilliseconds(500));
+					SplashScreenLoadingTCS = null;
+				}
+
+				_ = SafetyExtensions.IgnoreExceptions(() => SetServerWindowHandleAsync(MainWindow.Instance.WindowHandle), Logger);
+				_ = SafetyExtensions.IgnoreExceptions(async () =>
+				{
+					await ServerSession;
+					await MainWindow.Instance.InitializeApplicationAsync(appActivationArguments.Data);
+				}, Logger);
+
+				await telemetryInitialization;
 				await AppLifecycleHelper.InitializeAppComponentsAsync();
 			}
 		}
@@ -258,17 +222,8 @@ namespace Files.App
 
 			ActiveSessionTracker.OnActivationChanged(args.WindowActivationState != WindowActivationState.Deactivated);
 
-			if (args.WindowActivationState != WindowActivationState.Deactivated)
+			if (!_isWindowClosing && args.WindowActivationState != WindowActivationState.Deactivated)
 				AppModel.IsMainWindowClosed = false;
-
-			if (args.WindowActivationState != WindowActivationState.CodeActivated &&
-				args.WindowActivationState != WindowActivationState.PointerActivated)
-				return;
-
-			ApplicationData.Current.LocalSettings.Values["INSTANCE_ACTIVE"] = -Environment.ProcessId;
-
-			// Reclaim the tray icon if a sibling instance's exit removed the shared-GUID icon
-			SystemTrayIcon?.EnsureCreated();
 		}
 
 		/// <summary>
@@ -279,220 +234,86 @@ namespace Files.App
 		/// </remarks>
 		private async void Window_Closed(object sender, WindowEventArgs args)
 		{
-			// Let the final close after background teardown proceed
 			if (_isWindowTeardownCompleted)
 				return;
 
-			// Stop dispatcher timers before the close handler yields and window teardown begins.
-			AppModel.IsMainWindowClosed = true;
+			args.Handled = true;
+			if (_isWindowClosing)
+				return;
 
-			// Save application state and stop any background activity
-			IUserSettingsService userSettingsService = Ioc.Default.GetRequiredService<IUserSettingsService>();
-			StatusCenterViewModel statusCenterViewModel = Ioc.Default.GetRequiredService<StatusCenterViewModel>();
-			ICommandManager commandManager = Ioc.Default.GetRequiredService<ICommandManager>();
-
-			// A Workaround for the crash (#10110)
 			if (_LastOpenedFlyout?.IsOpen ?? false)
 			{
-				args.Handled = true;
-				_LastOpenedFlyout.Closed += (sender, e) => App.Current.Exit();
+				_LastOpenedFlyout.Closed += (_, _) => MainWindow.Instance.Close();
 				_LastOpenedFlyout.Hide();
 				return;
 			}
 
-			// Persist the final active stretch; it is reported on the next launch
+			_isWindowClosing = true;
+
+			// Outgoing COM calls fail while a close sent from another thread is being dispatched
+			if (PInvoke.InSendMessage())
+				await Task.Yield();
+
+			AppModel.IsMainWindowClosed = true;
+			ClearServerWindowHandle();
+			Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent().UnregisterKey();
 			ActiveSessionTracker.OnActivationChanged(false);
 
-			// Save the current tab list in case it was overwriten by another instance
-			if (userSettingsService.GeneralSettingsService.ContinueLastSessionOnStartUp || userSettingsService.AppSettingsService.RestoreTabsOnStartup)
-				AppLifecycleHelper.SaveSessionTabs();
-			else
-				await commandManager.CloseAllTabs.ExecuteAsync();
-
-			if (OutputPath is not null)
+			try
 			{
-				var instance = MainPageViewModel.AppInstances.FirstOrDefault(x =>
-					(x.TabItemContent ?? throw new InvalidOperationException("A tab does not have content.")).IsCurrentInstance);
-				if (instance is null)
-					return;
+				FilePropertiesHelpers.DestroyCachedWindows();
+				MainWindow.Instance.CloseOtherWindows();
 
-				var items = (instance.TabItemContent as ShellPanesPage)?.ActivePane?.SlimContentPage?.SelectedItems;
-				if (items is null)
-					return;
+				var settings = Ioc.Default.GetRequiredService<IUserSettingsService>();
+				var commands = Ioc.Default.GetRequiredService<ICommandManager>();
+				if (settings.GeneralSettingsService.ContinueLastSessionOnStartUp || settings.AppSettingsService.RestoreTabsOnStartup)
+					AppLifecycleHelper.SaveSessionTabs();
+				else
+					await commands.CloseAllTabs.ExecuteAsync();
 
-				var results = items.Select(x => x.ItemPath!).ToList();
-				System.IO.File.WriteAllLines(OutputPath, results);
-
-				using var eventHandle = PInvoke.CreateEvent(null, false, false, "FILEDIALOG");
-				PInvoke.SetEvent(eventHandle);
-			}
-
-			// Dev, preview and stable all run as "Files"; only this channel's other instances block parking
-			static bool IsSameChannelInstance(Process p)
-			{
-				if (p.Id == Environment.ProcessId)
-					return false;
-
-				try
+				if (OutputPath is not null)
 				{
-					return p.MainModule?.FileName.StartsWith(Package.Current.EffectivePath, StringComparison.OrdinalIgnoreCase) ?? false;
+					var instance = MainPageViewModel.AppInstances.FirstOrDefault(tab => tab.TabItemContent?.IsCurrentInstance == true);
+					var items = (instance?.TabItemContent as ShellPanesPage)?.ActivePane?.SlimContentPage?.SelectedItems;
+					if (items is not null)
+					{
+						System.IO.File.WriteAllLines(OutputPath, items.Select(item => item.ItemPath!));
+						using var eventHandle = PInvoke.CreateEvent(null, false, false, "FILEDIALOG");
+						PInvoke.SetEvent(eventHandle);
+					}
 				}
-				catch
-				{
-					// Access is denied reading another channel's MainModule
-					return false;
-				}
-			}
 
-			// Continue running the app on the background
-			var isClosedToBackground = false;
-			if (userSettingsService.GeneralSettingsService.LeaveAppRunning &&
-				!AppModel.ForceProcessTermination &&
-				!Process.GetProcessesByName("Files").Any(IsSameChannelInstance))
-			{
-				// Handled set after an await is read too late to cancel the close
-				args.Handled = true;
-				isClosedToBackground = true;
-
-				// Close open content dialogs
-				UIHelpers.CloseAllDialogs();
-
-				// Tear down the shell preview host (prevhost.exe) while the dispatcher still pumps; parking must not keep it attached
+				MainWindow.Instance.AppWindow.Hide();
 				SafetyExtensions.IgnoreExceptions(() => Ioc.Default.GetRequiredService<InfoPaneViewModel>().UnloadPreview());
 
-				// Close all notification banners except in progress
-				statusCenterViewModel.RemoveAllCompletedItems();
-
-				// Cache the window instead of closing it
-				MainWindow.Instance.AppWindow.Hide();
-
-				// Close all tabs
-				MainPageViewModel.AppInstances.ForEach(tabItem => tabItem.Unload());
-				MainPageViewModel.AppInstances.Clear();
-
-				// Wait for all properties windows to close
-				await FilePropertiesHelpers.WaitClosingAll();
-
-				// Claim INSTANCE_ACTIVE before parking; it may still name an already-exited sibling
-				ApplicationData.Current.LocalSettings.Values["INSTANCE_ACTIVE"] = -Environment.ProcessId;
-
-				// Sleep current instance
-				var pool = new Semaphore(0, 1, $"Files-{AppLifecycleHelper.AppEnvironment}-Instance");
-				Program.Pool = pool;
-
-				// Displays a notification the first time the app goes to the background
-				if (userSettingsService.AppSettingsService.ShowBackgroundRunningNotification)
+				if (settings.GeneralSettingsService.CloseToBackground && settings.AppSettingsService.ShowBackgroundRunningNotification)
 				{
 					SafetyExtensions.IgnoreExceptions(() =>
 					{
 						AppToastNotificationHelper.ShowBackgroundRunningToast();
-
-						userSettingsService.AppSettingsService.ShowBackgroundRunningNotification = false;
+						settings.AppSettingsService.ShowBackgroundRunningNotification = false;
 					});
 				}
 
-				var cts = new CancellationTokenSource();
-				TryEmptyWorkingSetWhenIdle(cts.Token);
-
-				// Waiting must not block the dispatcher; WinRT wrapper finalizers stall until it pumps again
-				await WaitOneAsync(pool);
-
-				cts.Cancel();
-				// Resume the instance; a rapid close-reopen-close may have already replaced the semaphore
-				pool.Dispose();
-				if (ReferenceEquals(Program.Pool, pool))
-					Program.Pool = null;
-
-				if (!AppModel.ForceProcessTermination)
+				SafetyExtensions.IgnoreExceptions(() =>
 				{
-					_ = AppLifecycleHelper.CheckAppUpdate();
-					return;
-				}
-			}
-
-			// Stop the tray icon's hidden window before continuing teardown so a late "Quit"
-			// click can't dispatch into OnQuitClicked once Application.Current is null.
-			SystemTrayIcon?.Dispose();
-			SystemTrayIcon = null;
-
-			// Method can take a long time, make sure the window is hidden
-			await Task.Yield();
-
-			// Try to maintain clipboard data after app close
-			SafetyExtensions.IgnoreExceptions(() =>
-			{
-				var dataPackage = Clipboard.GetContent();
-				if (dataPackage.Properties.PackageFamilyName == Package.Current.Id.FamilyName)
-				{
-					if (dataPackage.Contains(StandardDataFormats.StorageItems))
+					var dataPackage = Clipboard.GetContent();
+					if (dataPackage.Properties.PackageFamilyName == Package.Current.Id.FamilyName && dataPackage.Contains(StandardDataFormats.StorageItems))
 						Clipboard.Flush();
-				}
-			},
-			Logger);
+				}, Logger);
 
-			// Destroy cached properties windows
-			FilePropertiesHelpers.DestroyCachedWindows();
-
-			// Wait for ongoing file operations
-			FileOperationsHelpers.WaitForCompletion();
-
-			// Close the still-alive window for real now that teardown is done
-			if (isClosedToBackground && !_isWindowTeardownCompleted)
+				await Task.Run(FileOperationsHelpers.WaitForCompletion);
+			}
+			catch (Exception ex)
 			{
+				Logger.LogWarning(ex, "Failed to finish window teardown.");
+			}
+			finally
+			{
+				StopServerSession();
 				_isWindowTeardownCompleted = true;
 				MainWindow.Instance.Close();
 			}
-		}
-
-		private static async Task WaitOneAsync(WaitHandle handle)
-		{
-			var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-			var registration = ThreadPool.RegisterWaitForSingleObject(
-				handle,
-				static (state, _) => ((TaskCompletionSource)state!).TrySetResult(),
-				tcs,
-				Timeout.InfiniteTimeSpan,
-				executeOnlyOnce: true);
-
-			await tcs.Task;
-			registration.Unregister(null);
-		}
-
-		private static void TryEmptyWorkingSetWhenIdle(CancellationToken cancellationToken)
-		{
-			static void AggressiveGC(Windows.Win32.Foundation.HANDLE processHandle, CancellationToken cancellationToken)
-			{
-				GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-				GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
-				GC.WaitForPendingFinalizers();
-				GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
-				Thread.Sleep(1000);
-
-				if (cancellationToken.IsCancellationRequested)
-					return;
-
-				PInvoke.K32EmptyWorkingSet(processHandle);
-			}
-
-			new Thread(() =>
-			{
-				using var process = Process.GetCurrentProcess();
-				var processHandle = new Windows.Win32.Foundation.HANDLE(process.Handle);
-
-				// Try to empty the working set
-				AggressiveGC(processHandle, cancellationToken);
-
-				if (cancellationToken.IsCancellationRequested)
-					return;
-
-				FileOperationsHelpers.WaitForCompletion();
-				if (cancellationToken.IsCancellationRequested)
-					return;
-
-				// After all pending file operations are completed, try to empty the working set again
-				AggressiveGC(processHandle, cancellationToken);
-			})
-			{ IsBackground = true }.Start();
 		}
 
 		/// <summary>

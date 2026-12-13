@@ -69,10 +69,10 @@ namespace Files.App.UserControls.TabBar
 
 			var previous = currentInstance;
 			currentInstance = next;
-			if (previous is not null)
-				previous.IsCurrentInstance = false;
 			if (next is not null)
 				next.IsCurrentInstance = true;
+			if (previous is not null)
+				previous.IsCurrentInstance = false;
 
 			// Publish one pane change after both tabs have updated their activation state.
 			ActivePanesChanged?.Invoke(this, next as ShellPanesPage);

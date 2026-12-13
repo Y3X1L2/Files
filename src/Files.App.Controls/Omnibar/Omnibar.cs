@@ -31,6 +31,10 @@ namespace Files.App.Controls
 		private string _userInput = string.Empty;
 		private OmnibarTextChangeReason _textChangeReason = OmnibarTextChangeReason.None;
 		private bool _placeCaretAtEndOnFocus;
+		private bool _isFocusInFlyout;
+		private bool _isFirstSuggestionSelectionQueued;
+		private bool _isTextTypedByUser;
+		private bool _isSuggestionSelectedByUser;
 
 		private WeakReference<UIElement?> _previouslyFocusedElement = new(null);
 
@@ -88,15 +92,39 @@ namespace Files.App.Controls
 			_textBox.LostFocus += AutoSuggestBox_LostFocus;
 			_textBox.KeyDown += AutoSuggestBox_KeyDown;
 			_textBox.TextChanged += AutoSuggestBox_TextChanged;
+			_textBox.Loaded += (_, _) => ApplyClearButtonToolTip();
 			_textBoxSuggestionsPopup.GettingFocus += AutoSuggestBoxSuggestionsPopup_GettingFocus;
 			_textBoxSuggestionsPopup.Opened += AutoSuggestBoxSuggestionsPopup_Opened;
 			_textBoxSuggestionsListView.ItemClick += AutoSuggestBoxSuggestionsListView_ItemClick;
 			_textBoxSuggestionsListView.SelectionChanged += AutoSuggestBoxSuggestionsListView_SelectionChanged;
+			_textBoxSuggestionsListView.Items.VectorChanged += AutoSuggestBoxSuggestionsListView_ItemsVectorChanged;
 
 			// Set the default width
 			_textBoxSuggestionsContainerBorder.Width = ActualWidth;
 
 			GlobalHelper.WriteDebugStringForOmnibar("The template and the events have been initialized.");
+		}
+
+		private void ApplyClearButtonToolTip()
+		{
+			if (_textBox is not null && FindDescendant(_textBox, "DeleteButton") is { } button)
+				ToolTipService.SetToolTip(button, ClearButtonToolTip);
+		}
+
+		[DynamicWindowsRuntimeCast(typeof(FrameworkElement))]
+		private static FrameworkElement? FindDescendant(DependencyObject parent, string name)
+		{
+			for (int i = 0; i < Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(parent); i++)
+			{
+				var child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(parent, i);
+				if (child is FrameworkElement element && element.Name == name)
+					return element;
+
+				if (FindDescendant(child, name) is { } descendant)
+					return descendant;
+			}
+
+			return null;
 		}
 
 		public void PopulateModes()
@@ -165,6 +193,11 @@ namespace Files.App.Controls
 			// Set the correct AutoSuggestBox cursor position
 			AutoSuggestBoxPadding = new(leftPadding, 0, rightPadding, 0);
 
+			// The clear button of the last mode sits at the rounded end of the bar
+			VisualStateManager.GoToState(_textBox, itemIndex == itemCount - 1 ? "DeleteButtonCornersRounded" : "DeleteButtonCornersDefault", false);
+
+			_isTextTypedByUser = false;
+			_isSuggestionSelectedByUser = false;
 			_textChangeReason = OmnibarTextChangeReason.ProgrammaticChange;
 			ChangeTextBoxText(newMode.Text ?? string.Empty);
 
@@ -257,7 +290,7 @@ namespace Files.App.Controls
 
 		public void ChooseSuggestionItem(object obj, bool isOriginatedFromArrowKey = false)
 		{
-			if (CurrentSelectedMode is null)
+			if (CurrentSelectedMode is null || obj is null)
 				return;
 
 			if (CurrentSelectedMode.UpdateTextOnSelect ||

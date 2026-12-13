@@ -4,6 +4,8 @@
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Markup;
+using System.Runtime.InteropServices;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
 using Windows.System;
 using Windows.UI.Core;
@@ -15,6 +17,8 @@ namespace Files.App.Controls
 	public sealed partial class SidebarView : UserControl
 	{
 		private const double COMPACT_MAX_WIDTH = 200;
+		private const double COMPACT_PANE_LENGTH = 56;
+		private const double FLOATING_PANE_EXTRA_LENGTH = 4;
 
 		public event EventHandler<ItemInvokedEventArgs>? ItemInvoked;
 		public event EventHandler<ItemContextInvokedArgs>? ItemContextInvoked;
@@ -24,6 +28,10 @@ namespace Files.App.Controls
 
 		private bool draggingSidebarResizer;
 		private double preManipulationSidebarWidth = 0;
+
+		internal long LastDragOverTick { get; set; }
+
+		internal bool IsReorderDragActive { get; set; }
 
 		public SidebarView()
 		{
@@ -52,13 +60,33 @@ namespace Files.App.Controls
 		internal void RaiseItemDropped(SidebarItem sideBarItem, SidebarItemDropPosition dropPosition, DragEventArgs rawEvent)
 		{
 			if (sideBarItem.Item is null) return;
-			ItemDropped?.Invoke(this, new(sideBarItem.Item, rawEvent.DataView, dropPosition, rawEvent));
+
+			if (TryGetDataView(rawEvent) is not { } dataView) return;
+
+			ItemDropped?.Invoke(this, new(sideBarItem.Item, dataView, dropPosition, rawEvent));
 		}
 
-		internal void RaiseItemDragOver(SidebarItem sideBarItem, SidebarItemDropPosition dropPosition, DragEventArgs rawEvent)
+		internal Task RaiseItemDragOver(SidebarItem sideBarItem, SidebarItemDropPosition dropPosition, DragEventArgs rawEvent)
 		{
-			if (sideBarItem.Item is null) return;
-			ItemDragOver?.Invoke(this, new(sideBarItem.Item, rawEvent.DataView, dropPosition, rawEvent));
+			if (sideBarItem.Item is null) return Task.CompletedTask;
+
+			if (TryGetDataView(rawEvent) is not { } dataView) return Task.CompletedTask;
+
+			var args = new ItemDragOverEventArgs(sideBarItem.Item, dataView, dropPosition, rawEvent);
+			ItemDragOver?.Invoke(this, args);
+			return args.WhenDeferralsCompleted();
+		}
+
+		private static DataPackageView? TryGetDataView(DragEventArgs rawEvent)
+		{
+			try
+			{
+				return rawEvent.DataView;
+			}
+			catch (COMException)
+			{
+				return null;
+			}
 		}
 
 		private void UpdateMinimalMode()
@@ -80,6 +108,7 @@ namespace Files.App.Controls
 			switch (DisplayMode)
 			{
 				case SidebarDisplayMode.Compact:
+					PaneColumnDefinition.Width = new GridLength(COMPACT_PANE_LENGTH + (UseFloatingPaneStyle ? FLOATING_PANE_EXTRA_LENGTH : 0));
 					VisualStateManager.GoToState(this, "Compact", true);
 					break;
 				case SidebarDisplayMode.Expanded:
@@ -91,6 +120,9 @@ namespace Files.App.Controls
 					UpdateMinimalMode();
 					break;
 			}
+
+			var paneChromeState = UseFloatingPaneStyle ? "PaneChromeFloating" : DisplayMode is SidebarDisplayMode.Minimal ? "PaneChromeOverlay" : "PaneChromeNone";
+			VisualStateManager.GoToState(this, paneChromeState, false);
 
 			UpdateResizerAvailability();
 		}

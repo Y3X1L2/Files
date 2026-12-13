@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
 using Windows.Storage;
+using Windows.Win32;
 using static Files.App.Helpers.PathNormalization;
 
 namespace Files.App.Views.Layouts
@@ -44,6 +45,12 @@ namespace Files.App.Views.Layouts
 			}
 		}
 
+		public bool HasSelectionInOtherColumn(ColumnLayoutPage column)
+		{
+			return ColumnHost.ActiveBlades.ToList().Any(blade =>
+				blade.FindDescendant<ColumnLayoutPage>() is { } columnView && columnView != column && columnView.SelectedItems.Count > 0);
+		}
+
 		protected override void HookEvents()
 		{
 		}
@@ -71,6 +78,7 @@ namespace Files.App.Views.Layouts
 			if (nextBlade is null || arePathsDifferent)
 			{
 				DismissOtherBlades(listView);
+				ColumnHost.Padding = default;
 
 				var (frame, newblade) = CreateAndAddNewBlade();
 
@@ -88,14 +96,15 @@ namespace Files.App.Views.Layouts
 			}
 		}
 
-		public void SetWidth(int index)
+		/// <param name="minimumTextWidth">The width of the widest item name in the column.</param>
+		public void SetWidth(int index, double minimumTextWidth = 0)
 		{
 			var activeBlades = ColumnHost.ActiveBlades;
 			if (index < 0 || activeBlades is null || index >= activeBlades.Count)
 				return;
 
 			var blade = activeBlades[index];
-			blade?.SetWidth();
+			blade?.SetWidth(minimumTextWidth);
 
 			ColumnHost.ScrollToEnd();
 		}
@@ -210,6 +219,18 @@ namespace Files.App.Views.Layouts
 
 			UnhookEvents();
 			CommandsViewModel?.Dispose();
+		}
+
+		private Microsoft.UI.Dispatching.DispatcherQueueTimer? scrollPositionTimer;
+
+		public void DismissOtherBladesInPlace(int index)
+		{
+			// The remaining columns stay where they are while a double click can follow, so its second click lands on the same item
+			ColumnHost.Padding = new(0, 0, ColumnHost.ActiveBlades.Skip(index + 1).Sum(x => x.ActualWidth), 0);
+			DismissOtherBlades(index);
+
+			scrollPositionTimer ??= DispatcherQueue.CreateTimer();
+			scrollPositionTimer.Debounce(() => ColumnHost.Padding = default, TimeSpan.FromMilliseconds(PInvoke.GetDoubleClickTime()));
 		}
 
 		private void DismissOtherBlades(ListView listView)
@@ -525,7 +546,7 @@ namespace Files.App.Views.Layouts
 				{
 					var shellPages = ColumnHost.ActiveBlades.ToList()
 						.Select(x => (x.Content as Frame)!.Content as IShellPage);
-					var activeInstance = shellPages.SingleOrDefault(x => x!.IsCurrentInstance);
+					var activeInstance = shellPages.SingleOrDefault(x => x?.IsCurrentInstance is true);
 					return activeInstance ?? shellPages.Last();
 				}
 

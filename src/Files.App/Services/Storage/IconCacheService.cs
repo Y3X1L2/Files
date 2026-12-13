@@ -3,8 +3,10 @@
 
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 
 namespace Files.App.Services
 {
@@ -21,9 +23,6 @@ namespace Files.App.Services
 				=> HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Key), obj.Size);
 		}
 
-		// Dummy path to generate generic icons for files, executables, and shortcuts.
-		private static readonly string _dummyPath = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory)!, "x46696c6573");
-
 		private readonly ConcurrentDictionary<(string Key, uint Size), Lazy<Task<byte[]?>>> _cache = new(IconKeyComparer.Instance);
 		private readonly ConcurrentDictionary<(string Key, uint Size), Lazy<Task<BitmapImage?>>> _imageCache = new(IconKeyComparer.Instance);
 
@@ -38,12 +37,24 @@ namespace Files.App.Services
 					: AwaitAndEvictOnFaultAsync(_cache, key, existing, existingTask);
 			}
 
-			return GetCachedAsync(_cache, key, () =>
+			return GetCachedAsync(_cache, key, () => LoadGenericIconAsync(extension, isFolder, (int)key.Size));
+		}
+
+		private static async Task<byte[]?> LoadGenericIconAsync(string? extension, bool isFolder, int pixels)
+		{
+			byte[]? icon;
+			try
 			{
-				// Cache generic icons by type across local, virtual and remote locations.
-				var iconPath = isFolder ? Environment.SystemDirectory : _dummyPath + extension;
-				return FileThumbnailHelper.GetIconAsync(iconPath, size, isFolder, IconOptions.ReturnIconOnly);
-			});
+				var buffer = await Server.IconService.GetGenericIconAsync(extension ?? string.Empty, isFolder, pixels);
+				icon = buffer.Length == 0 ? null : buffer.ToArray();
+			}
+			catch (COMException ex)
+			{
+				App.Logger.LogInformation(ex, "Could not load a generic icon from the server.");
+				return null;
+			}
+
+			return icon;
 		}
 
 		public Task<BitmapImage?> GetIconImageAsync(string? itemPath, string? extension, bool isFolder, uint size, bool loadIfMissing = true)
@@ -79,7 +90,7 @@ namespace Files.App.Services
 		}
 
 		private static (string Key, uint Size) GetKey(string? extension, bool isFolder, uint size)
-			=> (isFolder ? ":folder:" : extension ?? ":noext:", size);
+			=> (isFolder ? ":folder:" : extension ?? ":noext:", FileThumbnailHelper.SnapToStandardSize(size * App.AppModel.AppWindowDPI));
 
 		private static Task<T?> GetCachedAsync<T>(
 			ConcurrentDictionary<(string Key, uint Size), Lazy<Task<T?>>> cache,

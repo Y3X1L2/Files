@@ -29,6 +29,8 @@ namespace Files.App.Views.Shells
 
 		private DateTimeFormats _lastDateTimeFormats;
 
+		private (StatusBarViewModel?, int, int, StatusBarItemCountFormat) _lastStatusBarItemCountState;
+
 		private Task _gitFetch = Task.CompletedTask;
 
 		private CancellationTokenSource _gitFetchToken = new CancellationTokenSource();
@@ -269,6 +271,8 @@ namespace Files.App.Views.Shells
 		{
 			if (e.PropertyName is nameof(IAppearanceSettingsService.ShowStatusBar))
 				NotifyPropertyChanged(nameof(IsStatusBarVisible));
+			else if (e.PropertyName is nameof(IAppearanceSettingsService.StatusBarItemCountFormat) && ContentPage is { } contentPage && ShellViewModel is { } shellViewModel)
+				UpdateStatusBarItemCount(contentPage, shellViewModel);
 		}
 
 		protected void FilesystemViewModel_PageTypeUpdated(object? sender, PageTypeUpdatedEventArgs e)
@@ -295,8 +299,6 @@ namespace Files.App.Views.Shells
 				return;
 
 			var shellViewModel = this.GetRequiredShellViewModel();
-
-			var directoryItemCountLocalization = Strings.Items.GetLocalizedFormatResource(shellViewModel.FilesAndFolders.Count);
 
 			BranchItem? headBranch = InstanceViewModel.IsGitRepository
 					? await GitHelpers.GetRepositoryHead(InstanceViewModel.GitRepositoryPath)
@@ -345,9 +347,27 @@ namespace Files.App.Views.Shells
 					headBranch);
 			}
 
-			contentPage.StatusBarViewModel.DirectoryItemCount = $"{shellViewModel.FilesAndFolders.Count} {directoryItemCountLocalization}";
-			contentPage.InfoPaneViewModel.DirectoryItemCount = $"{shellViewModel.FilesAndFolders.Count} {directoryItemCountLocalization}";
+			var itemsCount = shellViewModel.FilesAndFolders.Count;
+			contentPage.InfoPaneViewModel.DirectoryItemCount = $"{itemsCount} {Strings.Items.GetLocalizedFormatResource(itemsCount)}";
+			UpdateStatusBarItemCount(contentPage, shellViewModel);
 			contentPage.UpdateSelectionSize();
+		}
+
+		private void UpdateStatusBarItemCount(IBaseLayoutPage contentPage, ShellViewModel shellViewModel)
+		{
+			var itemsCount = shellViewModel.FilesAndFolders.Count;
+			var format = itemsCount == 0 ? StatusBarItemCountFormat.Total : userSettingsService.AppearanceSettingsService.StatusBarItemCountFormat;
+
+			// Most updates only report folder size progress
+			var state = (contentPage.StatusBarViewModel, itemsCount, shellViewModel.FoldersCount, format);
+			if (state == _lastStatusBarItemCountState)
+				return;
+
+			_lastStatusBarItemCountState = state;
+
+			contentPage.StatusBarViewModel.DirectoryItemCount = format is StatusBarItemCountFormat.FilesAndFolders
+				? Strings.PropertiesFilesAndFoldersCountString.GetLocalizedFormatResource(itemsCount - shellViewModel.FoldersCount, shellViewModel.FoldersCount)
+				: $"{itemsCount} {Strings.Items.GetLocalizedFormatResource(itemsCount)}";
 		}
 
 		protected async void FilesystemViewModel_GitDirectoryUpdated(object? sender, EventArgs e)
@@ -427,22 +447,42 @@ namespace Files.App.Views.Shells
 
 		protected void AppSettings_SortDirectionPreferenceUpdated(object? sender, SortDirection e)
 		{
-			ShellViewModel?.UpdateSortDirectionStatusAsync();
+			_ = SortKeepingSelectionAsync(x => x.UpdateSortDirectionStatusAsync());
 		}
 
 		protected void AppSettings_SortOptionPreferenceUpdated(object? sender, SortOption e)
 		{
-			ShellViewModel?.UpdateSortOptionStatusAsync();
+			_ = SortKeepingSelectionAsync(x => x.UpdateSortOptionStatusAsync());
 		}
 
 		protected void AppSettings_SortDirectoriesAlongsideFilesPreferenceUpdated(object? sender, bool e)
 		{
-			ShellViewModel?.UpdateSortDirectoriesAlongsideFilesAsync();
+			_ = SortKeepingSelectionAsync(x => x.UpdateSortDirectoriesAlongsideFilesAsync());
 		}
 
 		protected void AppSettings_SortFilesFirstPreferenceUpdated(object? sender, bool e)
 		{
-			ShellViewModel?.UpdateSortFilesFirstAsync();
+			_ = SortKeepingSelectionAsync(x => x.UpdateSortFilesFirstAsync());
+		}
+
+		// Reselects the selected items after sorting, since the list is rebuilt
+		private async Task SortKeepingSelectionAsync(Func<ShellViewModel, Task> sort)
+		{
+			if (ShellViewModel is null)
+				return;
+
+			var contentPage = ContentPage;
+			var selectedItems = contentPage?.SelectedItems.ToList();
+
+			await sort(ShellViewModel);
+
+			if (selectedItems is not { Count: > 0 } || contentPage != ContentPage)
+				return;
+
+			// Items that kept their position stay selected, so only the others are added back
+			var currentItems = contentPage!.SelectedItems;
+			if (currentItems.All(selectedItems.Contains))
+				contentPage.ItemManipulationModel.AddSelectedItems(selectedItems.Except(currentItems).ToList());
 		}
 
 		protected void CoreWindow_PointerPressed(object sender, PointerRoutedEventArgs args)

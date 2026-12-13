@@ -148,6 +148,14 @@ namespace Files.App.Data.Contexts
 					NotifyIfChanged(ref isMultiPaneAvailable, IsMultiPaneAvailable, nameof(IsMultiPaneAvailable));
 					NotifyIfChanged(ref isMultiPaneActive, IsMultiPaneActive, nameof(IsMultiPaneActive));
 					break;
+				case nameof(ShellPage.ShellViewModel):
+					if (filesystemViewModel is not null)
+						filesystemViewModel.PropertyChanged -= FilesystemViewModel_PropertyChanged;
+					filesystemViewModel = ShellPage?.ShellViewModel;
+					if (filesystemViewModel is not null)
+						filesystemViewModel.PropertyChanged += FilesystemViewModel_PropertyChanged;
+					OnPropertyChanged(nameof(Folder));
+					break;
 			}
 		}
 

@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 using Files.Shared.Helpers;
+using Microsoft.Extensions.Logging;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.Storage.FileProperties;
 
 namespace Files.App.Utils.Storage
@@ -34,14 +37,10 @@ namespace Files.App.Utils.Storage
 					return GetFontIconAsync(path, extension, size, iconOptions);
 			}
 
-			var resolvedPath = path is not null && path.StartsWith(@"\\?\", StringComparison.Ordinal)
-				? MtpHelpers.ResolveMtpShellPath(path) ?? path
-				: path;
-
-			return STATask.RunPooled(() => Win32Helper.GetIcon(resolvedPath, (int)size, isFolder, iconOptions), App.Logger);
+			return GetServerIconAsync(path, (int)size, isFolder, (uint)iconOptions, false);
 		}
 
-		private static uint SnapToStandardSize(double scaledSize)
+		internal static uint SnapToStandardSize(double scaledSize)
 		{
 			foreach (uint standardSize in _standardSizes)
 			{
@@ -65,11 +64,7 @@ namespace Files.App.Utils.Storage
 					return fontThumbnail;
 			}
 
-			var resolvedPath = path.StartsWith(@"\\?\", StringComparison.Ordinal)
-				? MtpHelpers.ResolveMtpShellPath(path) ?? path
-				: path;
-
-			return await STATask.RunPooled(() => Win32Helper.GetIcon(resolvedPath, (int)size, false, iconOptions), App.Logger);
+			return await GetServerIconAsync(path, (int)size, false, (uint)iconOptions, false);
 		}
 
 		/// <summary>
@@ -82,7 +77,21 @@ namespace Files.App.Utils.Storage
 		{
 			// Overlays render at 32px in thumbnail layouts and 16px in details/columns; scale by DPI so the badge isn't upscaled at fractional scaling
 			var overlaySize = (requestedSize >= 48 ? 32u : 16u) * App.AppModel.AppWindowDPI;
-			return STATask.RunPooled(() => Win32Helper.GetIconOverlay(path, (int)overlaySize, isFolder), App.Logger);
+			return GetServerIconAsync(path, (int)overlaySize, isFolder, 0, true);
+		}
+
+		private static async Task<byte[]?> GetServerIconAsync(string? path, int size, bool isFolder, uint options, bool overlay)
+		{
+			try
+			{
+				var buffer = await Server.IconService.GetIconAsync(path ?? string.Empty, size, isFolder, options, overlay);
+				return buffer.Length == 0 ? null : buffer.ToArray();
+			}
+			catch (COMException ex)
+			{
+				App.Logger.LogInformation(ex, "Could not load an icon from the server.");
+				return null;
+			}
 		}
 
 		[Obsolete]

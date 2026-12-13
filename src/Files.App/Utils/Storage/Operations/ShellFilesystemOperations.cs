@@ -438,7 +438,7 @@ namespace Files.App.Utils.Storage
 							try
 							{
 								var files = Directory.EnumerateFiles(failedPath, "*", SearchOption.AllDirectories);
-								filesToCheck.AddRange(files);
+								await Task.Run(() => filesToCheck.AddRange(files));
 							}
 							catch { }
 						}
@@ -449,7 +449,7 @@ namespace Files.App.Utils.Storage
 					}
 
 					var filePath = filesToCheck.Any() ? filesToCheck : failedSources.Select(x => x.Source).WhereNotNull();
-					var lockingProcess = WhoIsLocking(filePath);
+					var lockingProcess = await Task.Run(() => WhoIsLocking(filePath));
 
 					switch (await GetFileInUseDialog(filePath, lockingProcess))
 					{
@@ -680,6 +680,9 @@ namespace Files.App.Utils.Storage
 			{
 				fsProgress.ReportStatus(FileSystemStatusCode.Success);
 
+				if (RegexHelpers.AlternateStream().IsMatch(source.Path))
+					await ShellViewModel.RefreshAlternateStreamsAsync(source.Path);
+
 				var renamedDestination = renameResult.Items
 					.SingleOrDefault(x => x is { Succeeded: true, Destination: not null } &&
 						x.Source == source.Path &&
@@ -900,7 +903,6 @@ namespace Files.App.Utils.Storage
 				{
 					binItems ??= await StorageTrashBinService.GetAllRecycleBinFoldersAsync();
 
-					// Might still be null because we're deserializing the list from Json
 					if (!binItems.IsEmpty())
 					{
 						// Get original file name
